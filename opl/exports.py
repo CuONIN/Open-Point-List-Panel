@@ -23,7 +23,7 @@ FIELD_CATEGORIES = {
 
 SCOPES = {"ours": "我方未结", "customer": "客户未结", "all": "全部客户记录"}
 MODES = {"current": "当前状态", "occurred": "期间进入过", "latest": "最近一次变化",
-         "asof": "截至所选日", "planned": "本周实施计划", "unreported": "本周计划尚未上报"}
+         "asof": "截至所选日", "carried": "周前已在此状态", "planned": "本周实施计划", "unreported": "本周计划尚未上报"}
 ZF = {"pure": "纯 ZF", "joint": "豪森与 ZF 共同责任", "any": "所有 ZF 参与", "none": "无 ZF 参与"}
 EVENTS = {"baseline": "建账基线", "new": "新增", "meeting": "现场确认", "reopened": "客户重开",
           "returned": "责任转回", "manual_closed": "现场确认关闭", "customer_closed": "客户关闭", "transferred": "转纯 ZF",

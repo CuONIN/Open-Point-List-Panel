@@ -103,9 +103,20 @@ def line_app(root, line):
         return jsonify(line=line.config(),states=workflow.STATES,filters=filters,pure_responsibles=pure_responsibles,today=today(),week=week_of(today()),
                        translation_enabled=bool(os.environ.get("OPENAI_API_KEY")))
 
+    def overview_revision():
+        # 现场编辑递增修订号，导入另有批次号。 / Issue edits advance revisions and imports add batch IDs.
+        revision, batch = db().execute("""SELECT COALESCE(SUM(revision),0),
+                                       (SELECT COALESCE(MAX(id),0) FROM batches) FROM issues""").fetchone()
+        return f"{revision}-{batch}"
+
+    @app.get("/api/overview/revision")
+    def check_overview_revision():
+        return jsonify(revision=overview_revision())
+
     @app.get("/api/overview")
     def overview():
-        return jsonify(queries.overview(db(),request.args,line))
+        result = queries.overview(db(),request.args,line,show_subsequent=True)
+        return jsonify(**result,revision=overview_revision())
 
     @app.get("/api/issues")
     def issues():
@@ -150,7 +161,7 @@ def line_app(root, line):
             return change(workflow.transition,uid)
         i=need_issue(db(),uid)
         target=request.args.get("to")
-        fields=workflow.form_fields(i["state"],target,decode(i["local"])) if target else []
+        fields=workflow.form_fields(i["state"],target) if target else []
         return jsonify(fields=fields,allowed=workflow.allowed(i["state"]))
 
     @app.post("/api/issues/<int:uid>/events/<int:eid>")

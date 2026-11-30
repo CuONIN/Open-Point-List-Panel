@@ -160,20 +160,27 @@ def latest_changes(rows, start, end):
     return [row for row in rows if row["state_kind"] != "baseline" and start <= row["state_day"] <= end]
 
 
+def carried_issues(rows, start, cutoff):
+    """找出上周末已在当前状态的未结项。 / Select open issues continuously in their current state since before Monday."""
+    return [row for row in rows if row["state_day"] < start <= cutoff
+            and row["state"] not in ARCHIVE and row["resp_class"] != "zf"]
+
+
 def scheduled(row,week):
     plan=row["plan"]
     return bool(plan) and (plan==week if "-W" in plan else week_of(plan)==week)
 
 
 def weekly_work(rows, week, start, end):
-    """合并本周排期与截至统计日仍在本周开工的项。 / Include scheduled work and the latest transition into working this week."""
+    """本周排期与仍在整改的项按问题取并集。 / Union scheduled issues with all ongoing work at the cutoff."""
     result = []
     for row in rows:
         scheduled_here = scheduled(row, week)
-        started_here = (row["state"] == "working" and row["state_kind"] != "baseline"
-                        and start <= row["state_day"] <= end)
-        if scheduled_here or started_here:
-            result.append({**row, "is_week_plan": scheduled_here, "working_since": row["state_day"] if started_here else ""})
+        working = row["state"] == "working" and start <= end
+        if scheduled_here or working:
+            result.append({**row, "is_week_plan": scheduled_here,
+                           "working_since": row["state_day"] if working else "",
+                           "carried_work": working and row["state_day"] < start})
     return result
 
 
@@ -279,6 +286,8 @@ def filtered_issues(conn, params, *, source=False):
         rows = [r for r in rows if r["state"] in states]
     if mode == "latest":
         rows = latest_changes(rows, start, min(end, cutoff))
+    if mode == "carried":
+        rows = carried_issues(rows, start, cutoff)
     if mode in ("planned", "unreported"):
         rows = weekly_work(rows, week, start, min(end, cutoff))
         if mode == "unreported":
@@ -340,13 +349,33 @@ def filtered_issues(conn, params, *, source=False):
     return rows, cutoff
 
 
+def subsequent_progress(conn, rows, cutoff):
+    """按问题关联截至日以后的最新状态，保留历史快照。 / Attach the latest later event to each matching historical issue."""
+    if cutoff >= today() or not rows:
+        return []
+    by_id = {r["id"]: r for r in rows}
+    events = conn.execute("""SELECT issue_id, to_state, day, note FROM events WHERE id IN
+                          (SELECT MAX(id) FROM events WHERE day>? AND day<=? GROUP BY issue_id)
+                          ORDER BY day DESC,id DESC""", (cutoff, today()))
+    changes = []
+    for event in events:
+        row = by_id.get(event["issue_id"])
+        if row:
+            latest = dict(event)
+            row["subsequent"] = latest
+            changes.append({**latest, "number": row["number"], "then_state": row["state"]})
+    return changes
+
+
 def issue_list(conn, params, line=EOL):
     rows, cutoff = filtered_issues(conn, params)
     limit=min(max(int(params.get("limit") or 40),1),300)
     total=len(rows)
     pages=max(1,(total+limit-1)//limit)
     page=min(max(int(params.get("page") or 1),1),pages)
-    return dict(items=rows[(page-1)*limit:page*limit],total=total,page=page,pages=pages,
+    items = rows[(page-1)*limit:page*limit]
+    subsequent_progress(conn, items, cutoff)
+    return dict(items=items,total=total,page=page,pages=pages,
                 stations=group_by(rows,"station"),areas=group_by(rows,"area") if line.phased else [],as_of=cutoff)
 
 
@@ -376,12 +405,12 @@ def options(conn, line=EOL):
     return {key: sorted(values) for key, values in choices.items()}
 
 
-def overview(conn,params,line=EOL):
+def overview(conn,params,line=EOL, *, show_subsequent=False):
     """对比上周末存量，并按问题对本周流转去重。 / Compare the previous closing balance and deduplicate weekly transitions by issue."""
     week,start,end,cutoff=week_context(params)
     rows=rows_at(conn,cutoff)
     items={r["id"]:r for r in rows}
-    active=[r for r in rows if r["state"] not in ARCHIVE]
+    active=[r for r in rows if r["state"] not in ARCHIVE and r["resp_class"] != "zf"]
     prior=(date.fromisoformat(start)-timedelta(days=1)).isoformat()
     first=conn.execute("SELECT MIN(version) FROM batches WHERE applied=1 AND kind='zf'").fetchone()[0]
     prior_total=None
@@ -402,7 +431,11 @@ def overview(conn,params,line=EOL):
     latest_counts = Counter(row["state"] for row in latest_changes(rows, start, min(end, cutoff)))
     plans = weekly_work(rows, week, start, min(end, cutoff))
     plans.sort(key=lambda r: (r["plan"] if r["is_week_plan"] else r["working_since"], r["number"]))
-    return dict(week=week,start=start,end=end,as_of=cutoff,
+    # 从同一截止日快照统计，与可点击的清单共用口径。 / Use the same cutoff and scope as the linked issue list.
+    backlog = Counter(r["state"] for r in active)
+    carried = Counter(r["state"] for r in carried_issues(active, start, cutoff))
+    subsequent = subsequent_progress(conn, rows, cutoff) if show_subsequent else []
+    return dict(week=week,start=start,end=end,as_of=cutoff,backlog=backlog,carried=carried,subsequent=subsequent,
                 totals=dict(ours=len(active),customer=sum(r["state"]!="closed" for r in rows),
                             delta=None if prior_total is None else len(active)-prior_total,new=len(per_reason["new"]),
                             reopened=len(per_reason["reopened"]|per_reason["returned"]),
@@ -560,6 +593,12 @@ def report(conn,params,summary=None,line=EOL):
                           f"  问题总数 {counts['total']} / 我方未结 {counts['open']}",
                           f"  本周计划、整改、关闭或上报（去重） {counts['active']}",
                           f"  本周客户关闭 {counts['closed']} / 截至日已上报待核查 {counts['pending']}"])
+    lines.extend(["","截至日待跟进（含往周未结）"])
+    for state, label in STATES.items():
+        if state not in ARCHIVE and o["backlog"][state]:
+            lines.append(f"{label} {o['backlog'][state]} 条，其中周前已在该状态 {o['carried'][state]} 条")
+    if not t["ours"]:
+        lines.append("截至日我方未结 0 条。")
     lines.extend(["","本周状态更新"])
     for e in o["events"]:
         r=indexed[e["issue_id"]]
@@ -572,7 +611,7 @@ def report(conn,params,summary=None,line=EOL):
         if r["is_week_plan"]:
             timing.append("计划 " + r["plan"])
         if r["working_since"]:
-            timing.append("进入整改 " + r["working_since"])
+            timing.append(("跨周整改，开工于 " if r["carried_work"] else "进入整改 ") + r["working_since"])
         owner = r["plan_owner"] if r["is_week_plan"] else r["owner"]
         note = r["plan_note"] if r["is_week_plan"] else ""
         lines.extend([f"#{r['number']}  {r['station']}  {' / '.join(timing)}  {owner}  {note}  · {r['state_label']}",

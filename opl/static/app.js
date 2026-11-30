@@ -38,6 +38,22 @@ context.refreshConfig=()=>{
   if(!pendingConfig)pendingConfig=api("config").then(data=>{context.config=data;configured=true;}).finally(()=>{pendingConfig=null;});
   return pendingConfig;
 };
+// 按柏林日期检测跨日，周一自动切换默认周。 / Refresh the default week when the Berlin calendar rolls over.
+const berlinDate=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Berlin",year:"numeric",month:"2-digit",day:"2-digit"});
+async function refreshOverview(){
+  if(document.hidden || !configured || edit.open || drawer.open || address().page!=="overview")return;
+  if(context.config.today!==berlinDate.format(new Date()))return render();
+  const panel=main.querySelector("[data-overview-revision]");
+  if(!panel?.dataset.overviewRevision || main.hasAttribute("aria-busy"))return;
+  // 外部导入或其他标签页保存后再重绘，日常检查保留滚动位置。 / Redraw only on changes from other tabs or the Excel sync.
+  try {
+    const {revision}=await api("overview/revision");
+    if(panel.isConnected && revision!==panel.dataset.overviewRevision && address().page==="overview" &&
+       !document.hidden && !edit.open && !drawer.open && !main.hasAttribute("aria-busy"))await render();
+  } catch { /* 保留已显示的数据，下次可见时重试。 / Retry on the next check and keep the displayed overview. */ }
+}
+window.setInterval(refreshOverview,60000);
+document.addEventListener("visibilitychange",refreshOverview);
 function menu(open){
   document.body.classList.toggle("nav-open",open);
   document.querySelector(".mobile-menu").setAttribute("aria-expanded",String(open));
@@ -93,7 +109,7 @@ async function render(){
   main.setAttribute("aria-busy","true");
   if(changed){delete main.dataset.route;main.innerHTML=loading();window.scrollTo(0,0);}
   try{
-    if(!configured)await context.refreshConfig();
+    if(!configured || context.config.today!==berlinDate.format(new Date()))await context.refreshConfig();
     if(req!==renderSeq)return;
     const html=await page.render(a.params,controller.signal);
     if(req!==renderSeq)return;
@@ -144,7 +160,9 @@ document.addEventListener("click",event=>{
   if(el.hasAttribute("data-week-today") || el.hasAttribute("data-week-step")){
     const r=address(), current=r.params.week || context.config.week;
     if(r.page==="report")delete r.params.as_of;
-    go(r.page,{...r.params,week:el.hasAttribute("data-week-today")?context.config.week:shiftWeek(current,Number(el.dataset.weekStep))});return;
+    if(el.hasAttribute("data-week-today"))delete r.params.week;
+    else r.params.week=shiftWeek(current,Number(el.dataset.weekStep));
+    go(r.page,r.params);return;
   }
   if(el.dataset.issue){
     if(el.tagName==="A" && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey))return;

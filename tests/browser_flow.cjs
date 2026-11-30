@@ -114,7 +114,7 @@ async function verifyExcelFilters(page, origin) {
   await edit.locator("[name=to]").selectOption("closed");
   await edit.locator("[name=evidence]").waitFor();
   const required=await edit.locator("[required]").evaluateAll(inputs=>inputs.map(i=>i.name).filter(k=>k!=="to").sort());
-  assert.deepEqual(required,["actor","day","evidence"]);
+  assert.deepEqual(required,["day","evidence"]);
   await edit.locator("[name=actor]").fill("现场核查人");
   await edit.locator("[name=evidence]").fill("客户会议纪要 QA-16，确认人 AL");
   await edit.locator('[type="submit"]').click();await edit.waitFor({state:"hidden"});
@@ -153,12 +153,18 @@ async function main() {
     await drawer.locator("[data-transition]").click();
     await edit.locator("[name=to]").selectOption("planned");
     await edit.locator("[name=actor]").fill("测试记录");
-    await edit.locator("[name=owner]").fill("测试电工");
+    assert.equal(await edit.locator("[name=owner]").count(),0);
     await edit.locator("[name=plan]").fill("2026-12-01");
     await edit.locator("[name=note]").fill("检查 T2 线号，保存原始测量记录。");
     await edit.locator("[type=submit]").click();
     await edit.waitFor({state:"hidden"});
-    await drawer.getByRole("button", {name:"已列入计划"}).waitFor();
+    await drawer.getByRole("button", {name:"已列入计划"}).click();
+    await edit.locator("[name=to]").selectOption({label:"调整计划日期／周（保持已列入计划）"});
+    await edit.locator("[data-plan-type]").selectOption("week");
+    await edit.locator("[name=plan]").fill("2026-W50");
+    await edit.locator("[name=note]").fill("调整施工窗口");
+    await edit.locator("[type=submit]").click();
+    await edit.waitFor({state:"hidden"});
 
     await drawer.locator("[data-detail-tab=feedback]").click();
     await drawer.locator("[data-detail=feedback]").first().click();
@@ -220,7 +226,9 @@ async function main() {
     await drawer.getByRole("heading",{name:"问题 #1405b",exact:true}).waitFor();
     const detail = await (await page.request.get(origin + "api/issues/" + id)).json();
     assert.equal(detail.state, "planned");
-    assert.equal(detail.owner, "测试电工");
+    assert.equal(detail.owner, "");
+    assert.equal(detail.plan,"2026-W50");
+    assert.equal(detail.events.filter(ev=>ev.to_state==="planned").length,1);
     assert.equal(detail.events[0].to_state, "planned");
     assert.deepEqual(errors, []);
     console.log("PASS sticky header hit testing, detail retry and return, meeting update, feedback, related issues, mobile and linked task");

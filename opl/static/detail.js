@@ -110,6 +110,7 @@ async function updated(id,message,actor) {
   toast(message);
 }
 function errIn(node,e){node.innerHTML=failure(e);}
+const meetingActor=()=>field({key:"actor",label:"记录人",value:context.actor,placeholder:"未署名"});
 const requestFields=(d,body)=>({...body,revision:d.revision});
 export async function transition(id){
   transitionRequest?.abort();
@@ -121,7 +122,7 @@ export async function transition(id){
   const idPath="issues/"+id+"/transition"; let changeId=0;
   let form;
   form=dialogForm({title:"更改状态 · #"+d.number,submit:"确认状态变更",
-    body:'<div class="flow-line" style="margin-bottom:14px"><span class="muted">当前状态</span>'+statePill(d.state,d.state_label)+'</div><div class="form-grid">'+field({key:"to",label:"转入状态",type:"select",required:true,opts:allowed.map(x=>[x,stateName(x)]),wide:true})+actorField()+dayField()+'</div><div class="divider"></div><div class="form-grid" data-transition-fields></div>',
+    body:'<div class="flow-line" style="margin-bottom:14px"><span class="muted">当前状态</span>'+statePill(d.state,d.state_label)+'</div><div class="form-grid">'+field({key:"to",label:"转入状态",type:"select",required:true,opts:allowed.map(x=>[x,x==="planned" && d.state==="planned"?"调整计划日期／周（保持已列入计划）":stateName(x)]),wide:true})+meetingActor()+dayField()+'</div><div class="divider"></div><div class="form-grid" data-transition-fields></div>',
     onMount(f){
       f.elements.to.addEventListener("change",async()=>{
         const seq=++changeId, selected=f.elements.to.value, target=f.querySelector("[data-transition-fields]"), btn=f.querySelector('[type=submit]');
@@ -132,10 +133,8 @@ export async function transition(id){
         try{
           const data=await api(idPath+qs({to:selected}));
           if(seq!==changeId)return;
-          const specs=(data.fields || []).filter(spec=>!["actor","day","to","revision"].includes(spec.key));
-          const hasOwner=specs.some(spec=>spec.key==="owner");
-          target.innerHTML=specs.filter(spec=>spec.key!=="tracker" || !hasOwner).map(spec=>{
-            if(["owner","tracker"].includes(spec.key))return field({...spec,key:"owner",label:"我方负责人",value:spec.value || d.owner || d.tracker || ""});
+          target.innerHTML=(data.fields || []).map(spec=>{
+            if(spec.key==="plan" && d.state==="planned")return field({...spec,value:d.plan || ""});
             return field(spec);
           }).join("");
           btn.disabled=false;
@@ -143,7 +142,7 @@ export async function transition(id){
       });
     },async onSave(body){
       await api(idPath,{method:"POST",data:requestFields(d,body)});
-      await updated(id,"状态已更新",body.actor);
+      await updated(id,d.state==="planned" && body.to==="planned"?"计划已调整":"状态已更新",body.actor);
     }
   });
   form.querySelector('[type=submit]').disabled=true;
@@ -154,7 +153,7 @@ function editProfile(d){
     async onSave(v){await api("issues/"+d.id+"/profile",{method:"POST",data:requestFields(d,v)});await updated(d.id,"我方资料已保存",v.actor);}});
 }
 function editPlan(d){
-  dialogForm({title:"安排实施计划 · #"+d.number,body:'<div class="form-grid">'+actorField()+dayField()+field({key:"plan",type:"plan",label:"计划日期或日历周",value:d.plan || d.plan_candidate,required:true})+field({key:"owner",label:"我方负责人",value:d.owner || d.tracker,required:true})+field({key:"note",label:"计划行动／调整原因",type:"textarea",required:true})+'</div>',
+  dialogForm({title:"安排实施计划 · #"+d.number,body:'<div class="form-grid">'+meetingActor()+dayField()+field({key:"plan",type:"plan",label:"计划日期或日历周",value:d.plan || d.plan_candidate,required:true})+field({key:"note",label:"计划调整批注",type:"textarea",required:true})+'</div>',
     async onSave(v){await api("issues/"+d.id+"/plan",{method:"POST",data:requestFields(d,v)});await updated(d.id,"计划已保存",v.actor);}});
 }
 function addFeedback(d){

@@ -96,6 +96,35 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((before["working"], before["ready"], before["closed"], before["zf_only"]), (1,1,0,0))
         self.assertEqual({e["to_state"] for e in summary["events"]}, {"working","ready","closed","zf_only"})
 
+    def test_import_removes_carried_items_and_keeps_week_end_history(self):
+        """导入后重算往期存量，历史周继续显示最新去向。 / Reconcile carryovers and later progress after a customer import."""
+        self.move("working",day="2025-01-03",note="开工")
+        self.change(self.b,"transition",day="2025-01-03",to="ready",note="完成待报")
+        week = "2025-W02"
+        initial = self.get("overview?week="+week)
+        self.assertEqual(initial["carried"],{"working":1,"ready":1})
+        self.move("reported",day="2025-01-06",note="周一上报")
+        self.move("rework",day="2025-01-07",note="客户要求复测")
+        self.move("working",day="2025-01-07",note="重新开工")
+        active = self.get("overview?week="+week)
+        self.assertEqual(active["backlog"],{"working":1,"ready":1})
+        self.assertEqual(active["carried"],{"ready":1})
+        self.assertNotEqual(initial["revision"],active["revision"])
+        self.rows[0][-1] = "erledigt"
+        self.rows[1][9] = "ZF"
+        self.import_version("2025-01-08",self.rows)
+        archived = self.get("overview?week="+week)
+        self.assertNotEqual(archived["revision"],active["revision"])
+        self.assertEqual(self.get("overview/revision")["revision"],archived["revision"])
+        for mode, key in (("asof","backlog"),("carried","carried")):
+            self.assertEqual(archived[key],{})
+            self.assertEqual(self.get(f"issues?week={week}&mode={mode}&scope=ours")["total"],0)
+        self.assertEqual((archived["counts"]["closed"],archived["counts"]["zf_only"]),(1,1))
+        old = self.get("overview?week=2025-W01")
+        self.assertEqual(old["backlog"],initial["backlog"])
+        self.assertEqual({row["issue_id"]:row["to_state"] for row in old["subsequent"]},
+                         {self.a:"closed",self.b:"zf_only"})
+
     def test_weekly_clarification_union_uses_only_the_latest_state(self):
         """三类待确认按问题去重，并与下钻清单一致。 / Count the latest clarification states once per issue."""
         for uid, state in ((self.a,"clarify_zf"),(self.b,"confirm_internal")):
@@ -190,7 +219,7 @@ class WorkbenchTests(unittest.TestCase):
     def test_meeting_cycle_week_filters_and_optimistic_writes(self):
         initial = self.get(f"issues/{self.a}")
         fields = self.get(f"issues/{self.a}/transition?to=planned")["fields"]
-        self.assertEqual([f["key"] for f in fields], ["owner","plan","note"])
+        self.assertEqual([(f["key"], f["required"]) for f in fields], [("note",True),("plan",False)])
         self.move("planned", day="2025-01-03", plan="2025-W02", note="校准", status=200)
         for link in ("transition","plan","profile"):
             self.change(self.a,link,status=409,revision=initial["revision"])
@@ -211,6 +240,27 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(self.get("issues?owner=其他同事&owner=李工")["total"],1)
         self.assertNotIn("tracker",self.get("config")["filters"])
         self.assertIn("实测完成",self.get("report?week=2025-W02")["text"])
+
+    def test_reschedule_and_shortcuts_keep_comment_and_original_state_day(self):
+        """改期不重复流转；计划、执行可直接上报。 / Reschedule in place and report directly from planning or work."""
+        uid = self.a
+        self.change(uid,"transition",to="planned",note="排期未定")
+        initial = self.get(f"issues/{uid}")
+        self.assertFalse(initial["plan"])
+        self.change(uid,"transition",to="planned",day="2025-01-07",plan="2025-W03",note="周会定期")
+        self.change(uid,"transition",to="planned",day="2025-01-08",plan="2025-01-17",note="周五实施")
+        self.change(uid,"transition",to="planned",day="2025-01-09",note="未选时间",status=400)
+        after = self.get(f"issues/{uid}")
+        self.assertEqual((after["state"],after["state_day"],len(after["events"])),
+                         ("planned",initial["state_day"],len(initial["events"])))
+        self.assertEqual(after["plan"],"2025-01-17")
+        self.assertEqual({p["plan"] for p in after["plan_history"]},{"2025-W03","2025-01-17"})
+        self.assertEqual(self.get("issues?mode=asof&as_of=2025-01-07")["items"][-1]["plan"],"2025-W03")
+        self.change(uid,"transition",to="reported",day="2025-01-09",note="客户已收到")
+        self.change(self.b,"transition",to="working",note="开工")
+        self.change(self.b,"transition",to="reported",note="已在现场上报")
+        for issue in (uid,self.b):
+            self.assertEqual(self.get(f"issues/{issue}")["state"],"reported")
 
     def test_number_lists_blank_choices_and_export_match_the_grid(self):
         """核查同号后缀、空选、空值与导出。 / Exercise exact lists, blank selections and printed results."""
@@ -246,7 +296,8 @@ class WorkbenchTests(unittest.TestCase):
         report = self.get("report?"+weekly)["text"]
         self.assertIn("进入整改 2025-01-07",report)
         self.assertNotIn("2025-W04",report)
-        self.assertEqual(self.get("overview?week=2025-W03")["plans"],[])
+        carried = self.get("overview?week=2025-W03")["plans"]
+        self.assertEqual({row["id"] for row in carried if row["carried_work"]}, {self.a, self.b})
         self.change(self.b,"transition",day="2025-01-07",to="ready",owner="乙",note="当天已完成")
         self.assertEqual([r["id"] for r in self.get("overview?"+weekly)["plans"]],[self.a])
         self.assertEqual(self.get("issues?mode=unreported&"+weekly)["total"],1)

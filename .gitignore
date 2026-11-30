@@ -2,6 +2,7 @@
 /.runtime/
 /.venv/
 /data/
+/data.zip
 /backups/
 /.env
 /.env.*

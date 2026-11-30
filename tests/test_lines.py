@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -83,6 +84,64 @@ class MultiLineTests(unittest.TestCase):
             res=self.client.post("/api/imports/preview",data={"files":(f,self.customer.name)})
         self.assertEqual(res.status_code,400)
         self.assertIn("pal_stator",self.get("issues/1")["snapshots"][0]["url"])
+
+    def test_monday_backlog_drilldown_and_later_progress_on_both_lines(self):
+        """从 CW48 跨到 CW49，两个线体核对相同的交接口径。 / Verify Monday balances and subsequent history on both lines."""
+        ids = list(range(101,107))
+        states = ("clarify_zf","approve_zf","confirm_internal","working","ready","rework")
+        with TemporaryDirectory() as directory, patch("opl.queries.today",return_value="2026-11-30"), \
+                patch("opl.web.today",return_value="2026-11-30"), patch("opl.workflow.today",return_value="2026-11-30"):
+            root = Path(directory)
+            client = create_app(root).test_client()
+            from opl.lines import EOL
+            for line in (EOL,STATOR):
+                file = root / f"{line.key}-2026-11-23.xlsx"
+                if line == EOL:
+                    workbook(file,[[n,"2026-11-23","General","JF","PLC","","High",f"Fixture {n}","","Haosen","","offen"] for n in ids])
+                else:
+                    stator_book(file,[[n,"2026-11-23","Iseni","201-050","BMW","High",f"Fixture {n}","","Haosen","","offen","",""] for n in ids])
+                prefix = line.prefix+"/api/"
+                def get(url):
+                    res = client.get(prefix+url)
+                    self.assertEqual(res.status_code,200,res.data)
+                    return res.json
+                def move(uid,to,**data):
+                    res = client.post(prefix+f"issues/{uid}/transition", json={
+                        "revision": get(f"issues/{uid}")["revision"], "to":to, "note":"交接批注", **data})
+                    self.assertEqual(res.status_code,200,res.data)
+                with closing(connect(root,line)) as db:
+                    importer.import_book(db,root,file,line=line)
+                rows = sorted(get("issues")["items"],key=lambda r:int(r["number"]))
+                for row,state in zip(rows,states,strict=True):
+                    if state=="rework":
+                        move(row["id"],"ready",day="2026-11-27")
+                    move(row["id"],state,day="2026-11-27")
+                monday = get("overview")
+                self.assertEqual(monday["week"],"2026-W49")
+                self.assertEqual(monday["backlog"],dict.fromkeys(states,1))
+                self.assertEqual(monday["carried"],monday["backlog"])
+                self.assertEqual(sum(monday["counts"].values()),0)
+                self.assertEqual([item["number"] for item in monday["plans"]],["104"])
+                for state in states:
+                    url = "issues?scope=ours&mode=asof&week=2026-W49&as_of=2026-11-30&state="+state
+                    self.assertEqual(get(url)["total"],monday["backlog"][state])
+                    self.assertEqual(get(url.replace("mode=asof","mode=carried"))["total"],monday["carried"][state])
+                move(rows[4]["id"],"reported")    # 未填日期和姓名。 / Use the default date and unsigned author.
+                move(rows[5]["id"],"closed",evidence="周一验收通过")
+                monday = get("overview")
+                self.assertEqual((monday["counts"]["reported"],monday["counts"]["closed"],monday["totals"]["ours"]),(1,1,5))
+                self.assertNotIn("ready",monday["backlog"])
+                self.assertNotIn("rework",monday["carried"])
+                self.assertEqual(get("issues?mode=carried&week=2026-W49")["total"],4)
+                self.assertEqual(get("issues?mode=carried&week=2026-W49&state=reported")["total"],0)
+                old = get("overview?week=2026-W48")
+                self.assertEqual(old["backlog"],dict.fromkeys(states,1))
+                self.assertEqual([(r["number"],r["then_state"],r["to_state"],r["day"]) for r in old["subsequent"]],
+                                 [("106","rework","closed","2026-11-30"),("105","ready","reported","2026-11-30")])
+                latest = get("issues?mode=asof&week=2026-W48&state=ready")["items"][0]
+                self.assertEqual((latest["state"],latest["subsequent"]["to_state"]),("ready","reported"))
+                self.assertNotIn("周一验收通过",get("report?week=2026-W48")["text"])
+                self.assertIn("整改中 1 条，其中周前已在该状态 1 条",get("report?week=2026-W49")["text"])
 
     def test_shifted_description_only_imports_anchored_action(self):
         rows=[r.copy() for r in self.rows]

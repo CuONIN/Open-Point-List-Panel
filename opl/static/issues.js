@@ -7,7 +7,7 @@ const advanced=[
   ["category","客户类别"],["author","客户提出者"],["responsible","客户责任方"],["owner","我方负责人"],["zf","ZF 责任维度"]
 ].filter(([key])=>multiKeys.has(key) && (line.phased || key!=="station"));
 const modes=[["current","当前状态"],["occurred","期间进入过"],["latest","最近一次变化"],["asof","截至所选日"],
-  ["planned","本周实施计划"],["unreported","本周计划尚未上报"]];
+  ["carried","周前已在此状态"],["planned","本周实施计划"],["unreported","本周计划尚未上报"]];
 const scopes=[["ours","我方未结"],["customer","客户未结"],["all","全部客户记录"]];
 const labels=Object.fromEntries([...advanced,["station","工位"],["q","关键词"],["area","区域"],["state","我方状态"],["priority","优先级"],["week","统计周"],["as_of","截止日"],["mode","周筛选口径"],["event_kind","事件类型"]]);
 let advancedOpen=false,exportOrientation="portrait",exportLayout="field";
@@ -120,10 +120,12 @@ function fieldWork(it){
   const related=[...links.values()];
   const allLinks='<span class="related-links">'+related.join(" ")+'</span>';
   const list=related.length>4?'<details><summary>共 '+related.length+' 条</summary>'+allLinks+'</details>':allLinks;
-  const status=it.state==="closed"
+  const latest=it.subsequent;
+  const current=latest?'<div class="work-status"><span>现为</span>'+statePill(latest.to_state,null,latest.to_state==="closed"?null:it.id)+'<span>'+esc(latest.day)+'</span></div>':"";
+  const status=latest?statePill(it.state,it.state_label):it.state==="closed"
     ? '<button type="button" class="archived-state" data-issue="'+esc(it.id)+'" title="查看归档问题详情">'+statePill(it.state,it.state_label)+'</button>'
     : statePill(it.state,it.state_label,it.id);
-  return '<div class="field-work"><div class="work-status">'+status+'<span>状态日 <time>'+esc(it.state_day || "—")+'</time></span></div>'+
+  return '<div class="field-work"><div class="work-status">'+(latest?'<span>截至日</span>':'')+status+'<span>状态日 <time>'+esc(it.state_day || "—")+'</time></span></div>'+current+
     '<dl><dt>我方负责人</dt><dd>'+esc(it.owner || it.tracker || "待分配")+'</dd><dt>我方计划</dt><dd>'+esc(it.plan || "待安排")+'</dd>'+
     (related.length?'<dt>关联问题</dt><dd>'+list+'</dd>':"")+
     (it.order_no?'<dt>'+(String(it.order_no).trim()==="待投产"?"投产进度":"投产单号")+'</dt><dd>'+esc(it.order_no)+'</dd>':"")+'</dl></div>';

@@ -100,6 +100,12 @@ main{max-width:1800px;margin:0 auto;padding:26px clamp(16px,2.6vw,42px) 42px;out
 .grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .slab{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-top:1px solid #e4e9e9}
 .metric{position:relative;border:0;border-right:1px solid #e4e9e9;padding:14px 14px 16px 18px;text-align:left;min-width:0;background:#fff}
+.backlog-tile{display:flex;flex-direction:column;min-width:0;border-right:1px solid #e4e9e9}
+.backlog-tile:last-child{border-right:0}
+.backlog-tile .metric{border:0;padding-bottom:5px;flex:1}
+.metric-carried{display:block;padding:3px 8px 9px 12px;color:var(--quiet);font-size:.75rem;text-decoration:underline}
+@media(min-width:1151px){.metric-carried{padding-left:18px}}
+@media(max-width:700px){.backlog-tile:nth-child(3n){border-right:0}.backlog-tile:nth-child(n+4){border-top:1px solid #e4e9e9}}
 .metric:last-child{border-right:0}
 .metric:hover{background:#f4f8f6}
 .metric-caption{display:flex;align-items:center;gap:7px;font-size:.84rem;color:#455960;font-weight:540}
