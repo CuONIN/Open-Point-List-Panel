@@ -6,13 +6,14 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from openpyxl import Workbook
 from werkzeug.datastructures import MultiDict
 
-from opl import importer, maintenance
+from opl import importer, maintenance, workflow
 from opl.exports import print_data
-from opl.store import connect, decode, dump
+from opl.store import connect, decode, dump, writing
 from opl.web import create_app
 
 
@@ -144,6 +145,7 @@ class WorkbenchTests(unittest.TestCase):
         self.move("working",executor="甲",note="现场调整")
         self.change(self.b,"transition",to="ready",owner="乙",note="等待上报")
         self.rows[2][8] = "Customer status unchanged"
+        self.rows[0][0] = 1350
         self.import_version("2025-01-08",self.rows)
         for row in self.rows[:2]:
             row[8] = "07.01.2025: Repeat the alignment check.\n"+row[8]
@@ -217,6 +219,8 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((empty["total"],empty["pages"]), (0,1))
 
     def test_meeting_cycle_week_filters_and_optimistic_writes(self):
+        self.rows[0][0] = 1350
+        self.import_version("2025-01-03",self.rows)
         initial = self.get(f"issues/{self.a}")
         fields = self.get(f"issues/{self.a}/transition?to=planned")["fields"]
         self.assertEqual([(f["key"], f["required"]) for f in fields], [("note",True),("plan",False)])
@@ -283,6 +287,8 @@ class WorkbenchTests(unittest.TestCase):
 
     def test_weekly_plan_union_uses_latest_state_at_the_week_cutoff(self):
         """计划与当周进入整改取并集，检查跨周和同日多次流转。 / Combine plans with the latest working state at each cutoff."""
+        self.rows[1][0] = 1350
+        self.import_version("2025-01-03",self.rows)
         self.move("planned", day="2025-01-03", plan="2025-W02", note="本周排期")
         self.move("working", day="2025-01-06", executor="现场", note="按计划开工")
         self.change(self.b,"plan",day="2025-01-06",plan="2025-W04",owner="甲",note="原排期")
@@ -415,6 +421,47 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("本周客户关闭 1 / 截至日已上报待核查 0", thu)
         self.assertEqual(thu.count("本周计划、整改、关闭或上报（去重） 1"),2)
         self.assertEqual(self.client.get("/api/"+path+"2025-01-13").status_code,400)
+
+    def test_report_uses_each_dates_number_and_keeps_carryovers(self):
+        """历史周末与本周分别按编号计数；事件、链接和存量共用范围。 / Scope each balance by its dated number."""
+        self.rows[0][0] = 1350
+        self.import_version("2025-01-03",self.rows)
+        self.move("working",day="2025-01-03",note="跨周整改")
+        # 第二项本周才进入 1350 范围；另加 1351 用于验证排除。 / Renumber into scope this week and add an out-of-scope item.
+        self.rows[1][0] = 1350
+        extra = [1351,"2025-01-06","General","JF","QA","","Low","Outside cutoff","","HAOSEN","","offen"]
+        self.import_version("2025-01-06",[*self.rows,extra])
+        high_id = self.get("issues?q=1351")["items"][0]["id"]
+        self.change(high_id,"transition",to="working",note="超出编号范围")
+        self.change(self.b,"transition",to="ready",note="等待上报")
+        report = self.get("report?week=2025-W02&as_of=2025-01-06")
+        text = report["text"]
+        self.assertIn("我方未结 2 条，其中周前已在当前状态 1 条",text)
+        self.assertIn("较上周末净增加 1 条",text)
+        self.assertIn("本周新增 0 条",text)
+        self.assertIn("整改中 1 条，其中周前已在该状态 1 条",text)
+        self.assertIn("完成待上报 1 条，其中周前已在该状态 0 条",text)
+        self.assertIn("跨周整改，开工于 2025-01-03",text)
+        self.assertNotIn("Outside cutoff",text)
+        self.assertNotIn("#1351",text)
+        self.assertEqual(report["issue_refs"],{"1350a":self.a,"1350b":self.b})
+        self.assertEqual(self.get("overview?week=2025-W02")["totals"]["ours"],3)
+
+    def test_edit_can_commit_during_excel_parse(self):
+        """第二个连接在读取 Excel 时保存，导入匹配须看到其新状态。 / Match against a concurrent edit made during workbook parsing."""
+        original_read = importer.read_book
+        def edit_then_read(path,line):
+            with closing(connect(self.root)) as other:
+                other.execute("PRAGMA busy_timeout=0")
+                with writing(other):
+                    revision=other.execute("SELECT revision FROM issues WHERE id=?",(self.a,)).fetchone()[0]
+                    workflow.transition(other,self.a,dict(to="ready",day="2025-01-06",note="现场完成",revision=revision))
+            return original_read(path,line)
+        self.rows[0][8] += "\n07.01.2025: Additional adjustment."
+        with patch.object(importer,"read_book",side_effect=edit_then_read):
+            result = self.import_version("2025-01-08",self.rows)
+        self.assertEqual(result["summary"]["rework"],1)
+        self.assertEqual(self.get(f"issues/{self.a}")["state"],"rework")
 
     def test_customer_author_sort_order_and_unified_agv(self):
         """AGV 汇总同名工位，保留两个机器号。 / Group AGV by station while preserving both equipment IDs."""

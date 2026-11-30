@@ -74,6 +74,9 @@ def station_fields(src, stations):
 
 
 class MatchIndex:
+    """用客户编号和来源特征索引候选项，歧义交给人工核对。
+    Index candidates by number and source signature; leave ambiguous matches for review.
+    """
     def __init__(self, conn, source, incoming):
         self.by_sig, self.by_meta = defaultdict(set),defaultdict(set)
         self.by_num, self.by_text = defaultdict(set),defaultdict(set)
@@ -188,8 +191,9 @@ def customer_decision(row, old, issue, version, previous_version):
                       "comparison_date": cutoff, "basis": "上版最新行动日期" if previous_day else "上版清单日期"}
 
 
-def inspect_import(conn, root, path, filename, version="", revision_no=0, line=EOL):
-    """预演匹配和字段差异，遇到歧义时生成待核决策。 / Preview matches and differences, marking ambiguous decisions for review."""
+def read_import_source(root, path, filename, version, revision_no, line):
+    """在取得 SQLite 写锁前读完 Excel 和工位字典。 / Parse spreadsheets before acquiring SQLite's writer lock."""
+    digest = file_hash(path)
     kind,sheet,rows = read_book(path,line)
     if not rows:
         raise ValueError("工作表中没有可识别的问题行。")
@@ -200,9 +204,25 @@ def inspect_import(conn, root, path, filename, version="", revision_no=0, line=E
     revision_no = int(revision_no or 0)
     if revision_no < 0:
         raise ValueError("同日修订号应为非负整数。")
-    digest = file_hash(path)
-    previous = conn.execute("SELECT * FROM batches WHERE kind=? AND digest=?",(kind,digest)).fetchone()
+    if file_hash(path) != digest:
+        raise ValueError("工作簿在读取过程中发生了变化，请保存完毕后重新导入。")
     info = dict(file=filename,kind=kind,sheet=sheet,version=version,revision_no=revision_no,digest=digest)
+    stations = StatorStations() if line == STATOR else StationMap(root)
+    return info, rows, stations
+
+
+def inspect_import(conn, root, path, filename, version="", revision_no=0, line=EOL):
+    """预览与正式提交使用同一匹配逻辑。 / Preview and commit use the same matching rules."""
+    source = read_import_source(root, path, filename, version, revision_no, line)
+    return match_import(conn, line, *source)
+
+
+def match_import(conn, line, info, rows, stations):
+    """在当前数据库快照上匹配，避免覆盖解析 Excel 期间的现场更新。
+    Match against the current database snapshot so edits made during parsing are respected.
+    """
+    kind,version,revision_no = info["kind"],info["version"],info["revision_no"]
+    previous = conn.execute("SELECT version FROM batches WHERE kind=? AND digest=?",(kind,info["digest"])).fetchone()
     if previous:
         return {**info,"duplicate":True,"version":previous["version"],"summary":{**statistics(),"rows":len(rows)}},[],[]
     last = conn.execute("SELECT version,revision_no FROM batches WHERE kind='zf' AND applied=1 ORDER BY version DESC,revision_no DESC LIMIT 1").fetchone()
@@ -212,7 +232,6 @@ def inspect_import(conn, root, path, filename, version="", revision_no=0, line=E
         raise ValueError("同日修订号已经存在，请为不同内容选择新的修订号。")
     if kind!="zf" and not conn.execute("SELECT 1 FROM issues LIMIT 1").fetchone():
         raise ValueError("请先导入客户清单建立问题总账，再补充豪森资料。")
-    stations = StatorStations() if line == STATOR else StationMap(root)
     index = MatchIndex(conn,kind,rows)
     summary = statistics()
     summary["rows"] = len(rows)
@@ -488,15 +507,13 @@ def enrich(conn, uid, src, batch, sid, kind, day, line=EOL):
 def import_book(conn,root,path,filename=None,version="",revision_no=0,line=EOL):
     """归档原件并在一个写事务内提交整批行。 / Archive the original and commit a whole batch in one transaction."""
     filename = filename or path.name
-    initial_digest = file_hash(path)
+    source = read_import_source(root, path, filename, version, revision_no, line)
     with writing(conn):
-        info,decisions,missing = inspect_import(conn,root,path,filename,version,revision_no,line)
-        if info["digest"] != initial_digest:
-            raise ValueError("工作簿在读取过程中发生了变化，请保存完毕后重新导入。")
+        info,decisions,missing = match_import(conn,line,*source)
         if info["duplicate"]:
             return info
         digest,relative = source_file(root,path,line)
-        if digest != initial_digest or file_hash(root/relative) != digest:
+        if digest != info["digest"] or file_hash(root/relative) != digest:
             raise ValueError("工作簿在归档过程中发生了变化，请保存完毕后重新导入。")
         kind,day = info["kind"],info["version"]
         batch = conn.execute("""INSERT INTO batches(file,kind,version,revision_no,digest,path,sheet,applied,summary,recorded)

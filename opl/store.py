@@ -178,6 +178,7 @@ def initialize(conn):
 
 @contextmanager
 def writing(conn):
+    """先取得写锁，再核对修订号并原子提交。 / Acquire the writer lock before checking revisions and committing changes."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
@@ -233,6 +234,12 @@ def assign_number(conn, issue_id, base):
         conn.execute("INSERT INTO numbers VALUES(?,?,?)", (base, slot, issue_id))
 
 
-def number_map(conn):
-    rows = conn.execute("SELECT base,slot,issue_id,COUNT(*) OVER(PARTITION BY base) AS n FROM numbers")
+def number_map(conn, issue_id=None):
+    """单条读取时也计入同号兄弟项，使列表和弹窗的 a/b 后缀一致。
+    Count every sibling of each requested base so single-issue forms keep the same suffixes as the grid.
+    """
+    sql = "SELECT base,slot,issue_id,COUNT(*) OVER(PARTITION BY base) AS n FROM numbers"
+    if issue_id is not None:
+        sql += " WHERE base IN (SELECT base FROM numbers WHERE issue_id=?)"
+    rows = conn.execute(sql, (issue_id,) if issue_id is not None else ())
     return {(r["issue_id"], r["base"]): r["base"] + (suffix(r["slot"]) if r["n"] > 1 else "") for r in rows}

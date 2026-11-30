@@ -82,21 +82,16 @@ export function bindTasks(node,params){
     labels.get(id).then(value=>{if(el.isConnected)el.textContent=value;}).catch(()=>{});
   }
 }
+// 报告文本和编号链接来自同一统计范围，复制与打印共用该文本。 / Render, copy and print the same scoped report.
 export async function report(params,signal){
   const wk=params.week || context.config.week;
   const selection={week:wk,as_of:params.as_of};
   const data=await api("report"+qs(selection),{signal});
   const raw=data.text || "";
-  let refs=data.issue_refs;
-  if(!refs && raw.includes("#")){
-    try {
-      const ov=await api("overview"+qs(selection),{signal});
-      refs=Object.fromEntries([...(ov.events || []).map(e=>[e.number,e.issue_id]),...(ov.plans || []).map(p=>[p.number,p.id])]);
-    }catch(e){if(e.name==="AbortError")throw e;}
-  }
+  const refs=data.issue_refs || {};
   const linked=raw.split("\n").map(line=>{
     const m=/^(?:(\d{4}-\d{2}-\d{2}\s+))?#([^\s]+)(?=\s|$)/.exec(line);
-    if(!m || !Object.hasOwn(refs || {},m[2]))return esc(line);
+    if(!m || !Object.hasOwn(refs,m[2]))return esc(line);
     return esc(m[1] || "")+issueLink(refs[m[2]],m[2])+esc(line.slice(m[0].length));
   }).join("\n");
   const lastDay=data.end<context.config.today?data.end:context.config.today;

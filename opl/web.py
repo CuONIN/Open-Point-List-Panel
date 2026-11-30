@@ -16,7 +16,7 @@ from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from . import importer, queries, records, workflow
 from .lines import EOL, LINES
 from .excel import classify_responsible
-from .store import (ROOT, Conflict, connect, decode, dump, file_hash, initialize, json_hash,
+from .store import (ROOT, Conflict, connect, decode, dump, file_hash, initialize, json_hash, number_map,
                     need_issue, today, week_of, writing)
 
 
@@ -157,12 +157,29 @@ def line_app(root, line):
 
     @app.route("/api/issues/<int:uid>/transition",methods=["GET","POST"])
     def transition(uid):
+        """只读取状态表单所需字段；提交时仍在事务内校验修订号和合法后继。
+        Fetch only editor metadata. Validate the revision and destination again inside the write transaction.
+        """
         if request.method=="POST":
             return change(workflow.transition,uid)
-        i=need_issue(db(),uid)
+        conn = db()
+        i = need_issue(conn,uid)
+        state = i["state"]
+        allowed = workflow.allowed(state)
         target=request.args.get("to")
-        fields=workflow.form_fields(i["state"],target) if target else []
-        return jsonify(fields=fields,allowed=workflow.allowed(i["state"]))
+        if target:
+            return jsonify(fields=workflow.form_fields(state,target),allowed=allowed)
+        day = today()
+        if i["created_day"] > day:
+            raise LookupError("问题尚未在当前日期生效。")
+        number = number_map(conn,uid).get((uid,i["base"]),i["base"])
+        plan = None
+        if state=="planned":
+            plan = conn.execute("SELECT plan FROM plans WHERE issue_id=? AND day<=? ORDER BY day DESC,id DESC LIMIT 1",
+                                (uid,day)).fetchone()
+        return jsonify(id=uid,number=number,state=state,state_label=workflow.state_label(state,i["reason"]),
+                       revision=i["revision"],today=day,plan=plan[0] if plan else "",allowed=allowed,fields=[],
+                       forms={s:workflow.form_fields(state,s) for s in allowed})
 
     @app.post("/api/issues/<int:uid>/events/<int:eid>")
     def correct_event(uid,eid):
@@ -310,11 +327,7 @@ def line_app(root, line):
             _, start, end, _ = queries.week_context(request.args)
             if not start <= request.args["as_of"] <= end or request.args["as_of"] > today():
                 raise ValueError("统计截至日期须在所选周内，且不能晚于今天。")
-        summary = queries.overview(db(),request.args,line)
-        refs = {p["number"]:p["id"] for p in summary["plans"]}
-        refs.update({e["number"]:e["issue_id"] for e in summary["events"]})
-        return jsonify(text=queries.report(db(),request.args,summary,line),issue_refs=refs,
-                       start=summary["start"], end=summary["end"], as_of=summary["as_of"])
+        return jsonify(queries.report(db(),request.args,line))
 
     @app.post("/api/translate")
     def translate():

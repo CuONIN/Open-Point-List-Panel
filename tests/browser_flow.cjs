@@ -108,6 +108,9 @@ async function verifyExcelFilters(page, origin) {
   assert.deepEqual(await rows(),["#16"]);
   const stateButton=page.locator(".desktop-issues .work-cell [data-transition]");
   const id=await stateButton.getAttribute("data-transition");
+  const requests=[];
+  const record=event=>{if(event.method()==="GET")requests.push(new URL(event.url()));};
+  page.on("request",record);
   await stateButton.click();
   await edit.locator("[name=to]").waitFor();
   assert.deepEqual(await edit.locator("[name=to] option").evaluateAll(options=>options.map(o=>o.value).filter(Boolean)),["closed"]);
@@ -117,7 +120,17 @@ async function verifyExcelFilters(page, origin) {
   assert.deepEqual(required,["day","evidence"]);
   await edit.locator("[name=actor]").fill("现场核查人");
   await edit.locator("[name=evidence]").fill("客户会议纪要 QA-16，确认人 AL");
-  await edit.locator('[type="submit"]').click();await edit.waitFor({state:"hidden"});
+  // 故意暂缓清单刷新，已提交的状态应立即退出编辑。 / Hold the list refresh and require the committed form to close first.
+  let releaseList;
+  const held=new Promise(resolve=>{releaseList=resolve;});
+  await page.route("**/api/issues?*",async route=>{await held;await route.continue();},{times:1});
+  try{
+    await edit.locator('[type="submit"]').click();
+    await edit.waitFor({state:"hidden"});
+    assert.equal(requests.filter(url=>url.pathname.endsWith("/transition") && !url.search).length,1);
+    assert(!requests.some(url=>url.pathname.endsWith("/config") || url.pathname.endsWith("/issues/"+id) ||
+      (url.pathname.endsWith("/transition") && url.search)));
+  }finally{releaseList();page.off("request",record);}
   const detail=await (await page.request.get(origin+"api/issues/"+id)).json();
   assert.equal(detail.state,"closed");assert.equal(detail.events[0].actor,"现场核查人");
   assert(JSON.stringify(detail.events[0]).includes("QA-16"));

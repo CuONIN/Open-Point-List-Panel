@@ -203,13 +203,14 @@ export function dialogForm({title,body,submit="保存",onSave,onMount,wide=false
     event.preventDefault();
     if(!form.reportValidity() || form.dataset.busy)return;
     const message=form.querySelector(".form-message"), btn=form.querySelector('[type=submit]');
-    form.dataset.busy="1";btn.disabled=true;message.innerHTML="";
+    const caption=btn.textContent;
+    form.dataset.busy="1";btn.disabled=true;btn.textContent="正在处理…";message.innerHTML="";
     try {
       const data=new FormData(form);
       const keep=await onSave?.(Object.fromEntries(data),data,form);
       if(keep!==false)closeDialog(dialog);
     } catch (e) {message.innerHTML=failure(e);message.scrollIntoView({block:"nearest"});}
-    finally {delete form.dataset.busy;btn.disabled=false;}
+    finally {delete form.dataset.busy;btn.disabled=false;btn.textContent=caption;}
   };
   showDialog(dialog);
   onMount?.(form);
@@ -222,7 +223,7 @@ export function toast(message) {
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove("show"),3000);
 }
 export function actorField() {return field({key:"actor",label:"记录人",value:context.actor,required:true,placeholder:"现场操作人姓名"});}
-export function dayField() {return field({key:"day",label:"实际发生日期",type:"date",value:context.config.today,required:true});}
+export function dayField(day=context.config.today) {return field({key:"day",label:"实际发生日期",type:"date",value:day,required:true});}
 export function definitionGrid(pairs) {
   return '<dl class="info-grid">'+pairs.map(([label,value])=>'<div><dt>'+esc(label)+'</dt><dd>'+esc(value ?? "—")+'</dd></div>').join("")+'</dl>';
 }

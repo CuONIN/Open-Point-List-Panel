@@ -85,6 +85,21 @@ class MultiLineTests(unittest.TestCase):
         self.assertEqual(res.status_code,400)
         self.assertIn("pal_stator",self.get("issues/1")["snapshots"][0]["url"])
 
+    def test_stator_report_keeps_numbers_above_eol_limit(self):
+        """定子线使用自己的编号范围。 / PAL reports retain their independent issue numbering."""
+        self.rows[0][0] = 1351
+        file = self.root/"PAL-23-09-2025.xlsx"
+        stator_book(file,self.rows)
+        importer.import_book(self.db,self.root,file,line=STATOR)
+        issue = self.get("issues?q=1351")["items"][0]
+        reply = self.client.post(self.base+f"issues/{issue['id']}/transition",json={
+            "to":"working","day":"2025-09-23","note":"开始执行","revision":issue["revision"]})
+        self.assertEqual(reply.status_code,200)
+        report = self.get("report?week=2025-W40")
+        self.assertIn("#1351",report["text"])
+        self.assertIn("跨周整改",report["text"])
+        self.assertEqual(report["issue_refs"]["1351"],issue["id"])
+
     def test_monday_backlog_drilldown_and_later_progress_on_both_lines(self):
         """从 CW48 跨到 CW49，两个线体核对相同的交接口径。 / Verify Monday balances and subsequent history on both lines."""
         ids = list(range(101,107))

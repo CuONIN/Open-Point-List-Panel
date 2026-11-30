@@ -1,5 +1,5 @@
 // 展示问题详情并保存现场操作。 / Display issue details and submit field updates.
-import {actorField,api,line,areaToken,context,dayField,definitionGrid,dialogForm,empty,esc,failure,field,head,icon,issueLink,loading,priorityLabel,qs,setActor,showDialog,stateName,statePill,toast} from "./core.js";
+import {actorField,api,line,areaToken,closeDialog,context,dayField,definitionGrid,dialogForm,empty,esc,failure,field,head,icon,issueLink,loading,priorityLabel,qs,setActor,showDialog,stateName,statePill,toast} from "./core.js";
 
 let current=null, tab="overview", loadSeq=0, detailRequest, transitionRequest;
 const tabs=[["overview","问题详情"],["actions","客户行动"],["feedback","现场反馈"],["history","状态历史"],["relations","关联问题"],["versions","客户版本"]];
@@ -102,47 +102,44 @@ export async function openIssue(id,keepTab=false){
     frame.innerHTML=head("问题详情","detail-title")+'<div class="dialog-body stack">'+failure(e)+'<div><button type="button" class="btn" data-retry-detail="'+esc(id)+'">'+icon("reset")+'重新读取详情</button></div></div>';
   }
 }
-async function updated(id,message,actor) {
+// 只在可能更改筛选值时重读配置；详情和底表可以同时刷新。 / Refresh the drawer and grid independently after a committed edit.
+async function updated(id,message,actor,{filtersChanged=true}={}) {
   if(actor)setActor(actor);
-  if(document.getElementById("detail-dialog").open && String(current?.id)===String(id)) await openIssue(id,true);
-  try { await context.refreshConfig(); } catch { /* The edit is already saved. */ }
-  await context.refresh();
   toast(message);
+  const drawer = document.getElementById("detail-dialog").open && String(current?.id)===String(id) ? openIssue(id,true) : null;
+  if(filtersChanged){
+    try { await context.refreshConfig(); } catch { /* 写入已完成。 / The edit is already saved. */ }
+  }
+  await Promise.all([drawer,context.refresh()]);
 }
-function errIn(node,e){node.innerHTML=failure(e);}
 const meetingActor=()=>field({key:"actor",label:"记录人",value:context.actor,placeholder:"未署名"});
 const requestFields=(d,body)=>({...body,revision:d.revision});
+// 一次取得全部可达状态的字段；提交成功后再刷新筛选结果。 / Load reachable forms once and refresh the results after a successful write.
 export async function transition(id){
   transitionRequest?.abort();
   const request=new AbortController(),start=location.href;
   transitionRequest=request;
-  const d=await api("issues/"+encodeURIComponent(id),{signal:request.signal}), allowed=d.allowed || [];
+  const idPath="issues/"+encodeURIComponent(id)+"/transition";
+  const d=await api(idPath,{signal:request.signal}), allowed=d.allowed || [];
   if(request.signal.aborted || start!==location.href)return;
+  if(!d.forms){toast("请重新启动 OPL 本地服务，加载新版状态编辑器。");return;}
   if(!allowed.length){toast("该状态由客户生效版本判定。");return;}
-  const idPath="issues/"+id+"/transition"; let changeId=0;
-  let form;
-  form=dialogForm({title:"更改状态 · #"+d.number,submit:"确认状态变更",
-    body:'<div class="flow-line" style="margin-bottom:14px"><span class="muted">当前状态</span>'+statePill(d.state,d.state_label)+'</div><div class="form-grid">'+field({key:"to",label:"转入状态",type:"select",required:true,opts:allowed.map(x=>[x,x==="planned" && d.state==="planned"?"调整计划日期／周（保持已列入计划）":stateName(x)]),wide:true})+meetingActor()+dayField()+'</div><div class="divider"></div><div class="form-grid" data-transition-fields></div>',
+  const form=dialogForm({title:"更改状态 · #"+d.number,submit:"确认状态变更",
+    body:'<div class="flow-line" style="margin-bottom:14px"><span class="muted">当前状态</span>'+statePill(d.state,d.state_label)+'</div><div class="form-grid">'+field({key:"to",label:"转入状态",type:"select",required:true,opts:allowed.map(x=>[x,x==="planned" && d.state==="planned"?"调整计划日期／周（保持已列入计划）":stateName(x)]),wide:true})+meetingActor()+dayField(d.today)+'</div><div class="divider"></div><div class="form-grid" data-transition-fields></div>',
     onMount(f){
-      f.elements.to.addEventListener("change",async()=>{
-        const seq=++changeId, selected=f.elements.to.value, target=f.querySelector("[data-transition-fields]"), btn=f.querySelector('[type=submit]');
+      f.elements.to.addEventListener("change",()=>{
+        const selected=f.elements.to.value, target=f.querySelector("[data-transition-fields]"), btn=f.querySelector('[type=submit]');
         const dayLabel=f.elements.day.closest("label").querySelector("span");
         dayLabel.firstChild.textContent=selected==="closed"?"客户确认关闭日期":"实际发生日期";
-        target.innerHTML=selected?loading():"";btn.disabled=true;
-        if(!selected)return;
-        try{
-          const data=await api(idPath+qs({to:selected}));
-          if(seq!==changeId)return;
-          target.innerHTML=(data.fields || []).map(spec=>{
-            if(spec.key==="plan" && d.state==="planned")return field({...spec,value:d.plan || ""});
-            return field(spec);
-          }).join("");
-          btn.disabled=false;
-        }catch(e){if(seq===changeId)errIn(target,e);}
+        const specs=d.forms[selected] || [];
+        target.innerHTML=specs.map(spec=>spec.key==="plan" && d.state==="planned" ? field({...spec,value:d.plan}) : field(spec)).join("");
+        btn.disabled=!selected;
       });
     },async onSave(body){
       await api(idPath,{method:"POST",data:requestFields(d,body)});
-      await updated(id,d.state==="planned" && body.to==="planned"?"计划已调整":"状态已更新",body.actor);
+      closeDialog(form.closest("dialog"));
+      await updated(id,d.state==="planned" && body.to==="planned"?"计划已调整":"状态已更新",body.actor,{filtersChanged:false});
+      return false; // 刷新期间可能已打开另一表单。 / Leave any subsequently opened form alone.
     }
   });
   form.querySelector('[type=submit]').disabled=true;
@@ -178,7 +175,7 @@ function addRelation(d){
         if(epoch!==seq)return;
         const values=(data.items || []).filter(r=>r.id!==d.id);
         box.innerHTML=field({key:"other",type:"select",label:search?"搜索结果":"关联候选",required:true,opts:values.map(r=>[r.id,"#"+r.number+" · "+r.station+" · "+(r.zh || r.problem || "").slice(0,51)])})+(!values.length?'<p class="cell-sub">可输入客户号或工位名称重新搜索。</p>':"");
-      }catch(e){if(epoch===seq)errIn(box,e);}
+      }catch(e){if(epoch===seq)box.innerHTML=failure(e);}
     }
     form.querySelector("[data-related-search]").onclick=()=>populate(true);
     form.querySelector("[data-related-q]").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();void populate(true);}};

@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from difflib import SequenceMatcher
 import re
 
-from .excel import classify_responsible
+from .excel import classify_responsible, split_actions
 from .lines import EOL
 from .people import CUSTOMER_NAMES, customer_author, internal_owner
 from .stations import short_agv_machine, station_label
@@ -14,7 +14,7 @@ from .store import decode, iso_day, need_issue, number_map, today, week_bounds, 
 from .workflow import ARCHIVE, STATES, allowed, issue_owner, state_label
 
 
-EOL_PHASE_MAX_CUSTOMER_NUMBER = 1350
+EOL_REPORT_MAX_NUMBER = 1350
 
 
 def owner_names(value):
@@ -27,10 +27,13 @@ def event_view(row):
     return e
 
 
-def rows_at(conn, cutoff=None, only=None, *, source=False):
-    """选取截止日前的事件与计划，逆向应用后续字段变更。 / Select effective events and plans and undo later field edits."""
+def rows_at(conn, cutoff=None, only=None, *, source=False, activity=True):
+    """按业务日还原事件、计划和客户字段。汇总可跳过清单的行动摘要。
+    Rebuild the dated issue snapshot. Aggregates can omit the worklist's latest feedback and action.
+    """
     cutoff=cutoff or today()
-    numbers=number_map(conn)
+    historical=cutoff < today()
+    numbers=number_map(conn, only)
     predicate=" AND issue_id=?" if only else ""
     params=(cutoff,only) if only else (cutoff,)
     events={r["issue_id"]:r for r in conn.execute(
@@ -40,19 +43,21 @@ def rows_at(conn, cutoff=None, only=None, *, source=False):
     for r in conn.execute("SELECT * FROM plans WHERE day<=?"+predicate+" ORDER BY day,id",params):
         plans[r["issue_id"]]=r
     responses={}
-    for r in conn.execute("SELECT * FROM feedback WHERE day<=?"+predicate+" ORDER BY day,id",params):
-        responses[r["issue_id"]]=r
+    if activity:
+        for r in conn.execute("SELECT issue_id,day,note FROM feedback WHERE day<=?"+predicate+" ORDER BY day,id",params):
+            responses[r["issue_id"]]=r
     undo=defaultdict(list)
-    if cutoff<today():
+    if historical:
         for r in conn.execute("SELECT * FROM audit WHERE day>?"+predicate+" ORDER BY day DESC,id DESC",params):
             if r["kind"] in ("customer_diff","profile","supplement","owner_change","outdated_translation","translation"):
                 undo[r["issue_id"]].append((r["kind"],decode(r["payload"])))
     action_heads={}
-    for a in conn.execute("""SELECT issue_id,zh,original,day,date_raw FROM (
-              SELECT issue_id,zh,original,day,date_raw,ROW_NUMBER() OVER
-              (PARTITION BY issue_id ORDER BY day DESC,position,id) AS rank
-              FROM actions WHERE active=1 AND day<=?""" + predicate + ") WHERE rank=1", params):
-        action_heads[a["issue_id"]]=a
+    if activity and not historical:
+        for a in conn.execute("""SELECT issue_id,zh,original,day,date_raw FROM (
+                  SELECT issue_id,zh,original,day,date_raw,ROW_NUMBER() OVER
+                  (PARTITION BY issue_id ORDER BY day DESC,position,id) AS rank
+                  FROM actions WHERE active=1 AND day<=?""" + predicate + ") WHERE rank=1", params):
+            action_heads[a["issue_id"]]=a
     rows=[]
     for i in conn.execute("SELECT * FROM issues"+(" WHERE id=?" if only else ""),(only,) if only else ()):
         uid=i["id"]
@@ -80,9 +85,8 @@ def rows_at(conn, cutoff=None, only=None, *, source=False):
                 local.update(payload["old"])
         plan,fb=plans.get(uid),responses.get(uid)
         latest_action=action_heads.get(uid)
-        if cutoff < today():
+        if activity and historical:
             # 历史周报只纳入截止日以前的行动。 / A later action must not appear in a historical weekly report.
-            from .excel import split_actions
             parts=split_actions(customer.get("action",""))
             head=max((x for x in parts if x["date"]<=cutoff),key=lambda x:x["date"],default=None)
             latest_action=dict(head,day=head["date"]) if head else None
@@ -91,7 +95,6 @@ def rows_at(conn, cutoff=None, only=None, *, source=False):
         if latest_action and (not summary or latest_action["day"] and latest_action["day"]>summary_day):
             summary=latest_action["zh"] or latest_action["original"]
             summary_day=latest_action["day"] or latest_action["date_raw"]
-        payload=decode(e["payload"],{})
         base=customer["no"]
         row={k:customer.get(k,"") for k in (
             "station","machine","avo","area","priority","priority_raw","department","category","responsible",
@@ -110,8 +113,10 @@ def rows_at(conn, cutoff=None, only=None, *, source=False):
         row["variant"] = customer.get("variant","")
         row["station_cell"] = customer.get("station_cell",row["station_raw"])
         row["owner"] = issue_owner(local)
-        if cutoff < today() and payload.get("tracker") and "owner" not in local.get("manual_fields", ()):
-            row["owner"] = internal_owner(payload["tracker"])
+        if historical and "owner" not in local.get("manual_fields", ()):
+            legacy_tracker = decode(e["payload"],{}).get("tracker")
+            if legacy_tracker:
+                row["owner"] = internal_owner(legacy_tracker)
         if source:
             row["source_action"] = customer.get("action", "")
             row["changed_by"] = customer.get("changed_by", "")
@@ -160,10 +165,14 @@ def latest_changes(rows, start, end):
     return [row for row in rows if row["state_kind"] != "baseline" and start <= row["state_day"] <= end]
 
 
+def our_open(row):
+    """统一我方待办、清单及周报的责任范围。 / Use one ownership rule for open balances, filters and reports."""
+    return row["state"] not in ARCHIVE and row["resp_class"] != "zf"
+
+
 def carried_issues(rows, start, cutoff):
     """找出上周末已在当前状态的未结项。 / Select open issues continuously in their current state since before Monday."""
-    return [row for row in rows if row["state_day"] < start <= cutoff
-            and row["state"] not in ARCHIVE and row["resp_class"] != "zf"]
+    return [row for row in rows if row["state_day"] < start <= cutoff and our_open(row)]
 
 
 def scheduled(row,week):
@@ -268,7 +277,7 @@ def filtered_issues(conn, params, *, source=False):
     states = selected(params, "state")
     scope = scope_for(params)
     if scope == "ours":
-        rows = [r for r in rows if r["state"] not in ARCHIVE and r["resp_class"] != "zf"]
+        rows = [r for r in rows if our_open(r)]
     elif scope == "customer":
         rows = [r for r in rows if r["state"] != "closed"]
     if mode == "occurred":
@@ -391,7 +400,7 @@ def options(conn, line=EOL):
         keys = [k for k in keys if k not in ("area", "machine", "avo", "department", "category")]
     choices = {key: set() for key in keys}
     zf_choices = {"none", "pure", "joint"}
-    for row in rows_at(conn):
+    for row in rows_at(conn, activity=False):
         for key in keys:
             values = owner_names(row[key]) if key == "owner" else [row[key]]
             if key == "station":
@@ -405,18 +414,29 @@ def options(conn, line=EOL):
     return {key: sorted(values) for key, values in choices.items()}
 
 
-def overview(conn,params,line=EOL, *, show_subsequent=False):
-    """对比上周末存量，并按问题对本周流转去重。 / Compare the previous closing balance and deduplicate weekly transitions by issue."""
+def weekly_data(conn, params, line, *, for_report=False, show_subsequent=False):
+    """汇总与明细取自同一快照；两周的余额各按当时编号判断范围。
+    Build totals and detail links from one snapshot. Apply the number limit at each balance's own cutoff.
+    """
+    def snapshot(day):
+        rows = rows_at(conn, day, activity=not for_report)
+        if for_report and line == EOL:
+            return [r for r in rows if r["base"].isdigit() and int(r["base"]) <= EOL_REPORT_MAX_NUMBER]
+        return rows
+
     week,start,end,cutoff=week_context(params)
-    rows=rows_at(conn,cutoff)
+    rows=snapshot(cutoff)
     items={r["id"]:r for r in rows}
-    active=[r for r in rows if r["state"] not in ARCHIVE and r["resp_class"] != "zf"]
+    active=[r for r in rows if our_open(r)]
     prior=(date.fromisoformat(start)-timedelta(days=1)).isoformat()
     first=conn.execute("SELECT MIN(version) FROM batches WHERE applied=1 AND kind='zf'").fetchone()[0]
     prior_total=None
     if first and first<=prior and start<=today():
-        prior_total=conn.execute("""SELECT COUNT(*) FROM events WHERE id IN
-         (SELECT MAX(id) FROM events WHERE day<=? GROUP BY issue_id) AND to_state NOT IN ('closed','zf_only')""",(prior,)).fetchone()[0]
+        if for_report:
+            prior_total = sum(our_open(r) for r in snapshot(prior))
+        else:
+            prior_total=conn.execute("""SELECT COUNT(*) FROM events WHERE id IN
+             (SELECT MAX(id) FROM events WHERE day<=? GROUP BY issue_id) AND to_state NOT IN ('closed','zf_only')""",(prior,)).fetchone()[0]
     current_events=[]
     per_state=defaultdict(set)
     per_reason=defaultdict(set)
@@ -442,7 +462,13 @@ def overview(conn,params,line=EOL, *, show_subsequent=False):
                             returned=len(per_reason["returned"]),closed=len(per_state["closed"]),transferred=len(per_state["zf_only"])),
                 areas=group_by(active,"area") if line.phased else [],stations=group_by(active,"station"),
                 counts={s:latest_counts[s] for s in STATES},stocks=dict(Counter(r["state"] for r in rows)),
-                events=current_events,plans=plans,baseline=first)
+                events=current_events,plans=plans,baseline=first), items
+
+
+def overview(conn,params,line=EOL, *, show_subsequent=False):
+    """概览覆盖整条线，周报的编号上限仅在生成报告时生效。 / Show the entire line on the dashboard."""
+    summary, _ = weekly_data(conn, params, line, show_subsequent=show_subsequent)
+    return summary
 
 
 def links_for(conn, uid, numbers):
@@ -551,18 +577,16 @@ def review_list(conn, page=1, limit=100, status="open"):
 
 
 def phase_summary(rows, summary):
-    """按截至日的客户主编号分期统计，同号后缀各计一条。 / Count each eligible issue, including distinct suffixes."""
+    """在周报范围内按期去重，跨周在改也算当周实施。 / Count each scoped issue once per phase, including ongoing work."""
     states_this_week = defaultdict(set)
     for event in summary["events"]:
         states_this_week[event["issue_id"]].add(event["to_state"])
     groups = {"一期（S1 + General）": Counter(), "二期（S2）": Counter()}
     for row in rows:
-        if not row["base"].isdigit() or int(row["base"]) > EOL_PHASE_MAX_CUSTOMER_NUMBER:
-            continue
         group = groups["二期（S2）" if row["area"] == "S2" else "一期（S1 + General）"]
         weekly = states_this_week[row["id"]]
         group["total"] += 1
-        group["open"] += row["state"] not in ARCHIVE and row["resp_class"] != "zf"
+        group["open"] += our_open(row)
         group["closed"] += "closed" in weekly
         group["pending"] += row["state"] == "reported"
         planned = scheduled(row, summary["week"])
@@ -571,23 +595,26 @@ def phase_summary(rows, summary):
     return groups
 
 
-def report(conn,params,summary=None,line=EOL):
+def report(conn,params,line=EOL):
+    """以同一组问题生成可复制的周报、分期数字及详情链接。 / Render the report and its links from the same eligible issues."""
     from .records import tasks
-    o=summary if summary is not None else overview(conn,params,line)
+    o,indexed = weekly_data(conn, params, line, for_report=True)
     t=o["totals"]
     delta=t["delta"]
-    net="缺上周基线" if delta is None else f"较上周末{'净增加' if delta>0 else '净减少'} {abs(delta)} 条"
+    net="缺上周基线" if delta is None else ("与上周末持平" if delta == 0 else
+        f"较上周末{'净增加' if delta>0 else '净减少'} {abs(delta)} 条")
     lines=[f"ZF Saarbrücken · {line.name}周报  {o['week'].replace('-W','-CW')}",
-           f"{o['start']} 至 {o['end']}，统计截至 {o['as_of']}","",
-           f"我方未结 {t['ours']} 条，客户未结 {t['customer']} 条，{net}。",
+           f"{o['start']} 至 {o['end']}，统计截至 {o['as_of']}"]
+    if line == EOL:
+        lines.append(f"问题统计范围：客户主编号 ≤ {EOL_REPORT_MAX_NUMBER}，含同号后缀。")
+    lines.extend(["", f"我方未结 {t['ours']} 条，其中周前已在当前状态 {sum(o['carried'].values())} 条，{net}。客户未结 {t['customer']} 条。",
            f"本周新增 {t['new']} 条，重开或责任转回 {t['reopened']} 条，客户关闭 {t['closed']} 条，转纯 ZF {t['transferred']} 条。","",
-           ("区域汇总" if line.phased else "工位汇总（多工位问题在各工位各计一次）")+"   未结 / High / Medium / Low"]
+           ("区域汇总" if line.phased else "工位汇总（多工位问题在各工位各计一次）")+"   未结 / High / Medium / Low"])
     group = "area" if line.phased else "station"
     for a in o[group+"s"]:
         lines.append(f"{a[group]}   {a['total']} / {a['High']} / {a['Medium']} / {a['Low']}")
-    indexed={r["id"]:r for r in rows_at(conn,o["as_of"])}
     if line.phased:
-        lines.extend(["", f"分期统计（客户编号 ≤ {EOL_PHASE_MAX_CUSTOMER_NUMBER}，含同号后缀）"])
+        lines.extend(["", f"分期统计（客户编号 ≤ {EOL_REPORT_MAX_NUMBER}，含同号后缀）"])
         for phase, counts in phase_summary(indexed.values(), o).items():
             lines.extend([phase,
                           f"  问题总数 {counts['total']} / 我方未结 {counts['open']}",
@@ -622,4 +649,6 @@ def report(conn,params,summary=None,line=EOL):
     for task in items:
         lines.append(f"{task['title']}  {task['owner']}  {task['due']}  {task['status']}")
     if not items: lines.append("本周尚无专项任务。")
-    return "\n".join(lines)
+    refs = {p["number"]:p["id"] for p in o["plans"]}
+    refs.update({e["number"]:e["issue_id"] for e in o["events"]})
+    return dict(text="\n".join(lines),issue_refs=refs,start=o["start"],end=o["end"],as_of=o["as_of"])
