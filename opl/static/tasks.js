@@ -95,9 +95,12 @@ export async function report(params,signal){
     return esc(m[1] || "")+issueLink(refs[m[2]],m[2])+esc(line.slice(m[0].length));
   }).join("\n");
   const lastDay=data.end<context.config.today?data.end:context.config.today;
+  const breakdown=(data.phases || []).map(p=>'<details class="collapse"><summary>'+esc(p.phase)+' · 核对统计编号</summary>'+
+    p.metrics.map(m=>'<div class="flow-line"><b>'+esc(m.label)+'　'+m.issues.length+' 条</b> '+
+      m.issues.map(i=>issueLink(i.id,i.number)).join(" ")+'</div>').join("")+'</details>').join("");
   const cutoff='<label>统计截至 <input type="date" data-report-cutoff min="'+esc(data.start)+'" max="'+esc(lastDay)+'" value="'+esc(data.as_of)+'"'+(lastDay<data.start?' disabled':'')+'></label>';
   return '<div class="report-view">'+pageTitle("项目周报",weekLabel(wk)+" · "+line.name,weekTools(wk)+cutoff)+
-    '<div class="stack"><section class="card"><div class="card-head"><div class="head-area">'+icon("report")+'<h2>周报内容</h2></div><div class="tools"><button type="button" class="btn small-btn" data-report-copy>'+icon("copy")+'复制全文</button><button type="button" class="btn small-btn" data-print>'+icon("print")+'打印</button></div></div><pre class="report-output" tabindex="0">'+linked+'</pre></section></div></div>';
+    '<div class="stack"><section class="card"><div class="card-head"><div class="head-area">'+icon("report")+'<h2>周报内容</h2></div><div class="tools"><button type="button" class="btn small-btn" data-report-copy>'+icon("copy")+'复制全文</button><button type="button" class="btn small-btn" data-print>'+icon("print")+'打印</button></div></div>'+breakdown+'<pre class="report-output" tabindex="0">'+linked+'</pre></section></div></div>';
 }
 export function bindReport(node,params){
   node.querySelector("[data-report-cutoff]").onchange=e=>{

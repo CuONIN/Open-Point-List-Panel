@@ -172,7 +172,7 @@ async function main() {
     await edit.locator("[type=submit]").click();
     await edit.waitFor({state:"hidden"});
     await drawer.getByRole("button", {name:"已列入计划"}).click();
-    await edit.locator("[name=to]").selectOption({label:"调整计划日期／周（保持已列入计划）"});
+    await edit.locator("[name=to]").selectOption({label:"补充进展／调整排期（保持已列入计划）"});
     await edit.locator("[data-plan-type]").selectOption("week");
     await edit.locator("[name=plan]").fill("2026-W50");
     await edit.locator("[name=note]").fill("调整施工窗口");

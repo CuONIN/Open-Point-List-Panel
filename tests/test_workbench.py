@@ -253,7 +253,7 @@ class WorkbenchTests(unittest.TestCase):
         self.assertFalse(initial["plan"])
         self.change(uid,"transition",to="planned",day="2025-01-07",plan="2025-W03",note="周会定期")
         self.change(uid,"transition",to="planned",day="2025-01-08",plan="2025-01-17",note="周五实施")
-        self.change(uid,"transition",to="planned",day="2025-01-09",note="未选时间",status=400)
+        self.change(uid,"transition",to="planned",day="2025-01-09",note="备件已就位，沿用原排期")
         after = self.get(f"issues/{uid}")
         self.assertEqual((after["state"],after["state_day"],len(after["events"])),
                          ("planned",initial["state_day"],len(initial["events"])))
@@ -295,7 +295,8 @@ class WorkbenchTests(unittest.TestCase):
         item = self.get(f"issues/{self.a}")
         self.assertEqual(item["order_no"],"WO-15\nWO-16\nWO-17")
         self.change(self.a,f"events/{item['events'][0]['id']}",day="2025-01-07",note="早于实际到货",status=400)
-        self.assertNotIn("progress",item)
+        self.assertEqual(item["progress"]["note"],"到货后安装")
+        self.assertNotIn("expected",item["progress"]["fields"])
         self.assertEqual(self.get("overview?week=2025-W02")["counts"]["working"],1)
         self.move("waiting",day="2025-01-08",resource="停线／停电窗口",note="等待试车时间")
         next_round = self.get(f"issues/{self.a}")["progress"]
@@ -367,7 +368,8 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(len(plan),2)
         self.assertEqual(self.get("issues?mode=planned&scope=all&"+weekly)["total"],2)
         report = self.get("report?"+weekly)["text"]
-        self.assertIn("进入整改 2025-01-07",report)
+        self.assertIn("本周计划关闭　0 条",report)
+        self.assertNotIn("进入整改 2025-01-07",report)
         self.assertNotIn("2025-W04",report)
         carried = self.get("overview?week=2025-W03")["plans"]
         self.assertEqual({row["id"] for row in carried if row["carried_work"]}, {self.a, self.b})
@@ -480,13 +482,13 @@ class WorkbenchTests(unittest.TestCase):
             return text.split("分期统计（客户编号 ≤ 1350，含同号后缀）")[1].split("本周状态更新")[0]
         wed = section("2025-01-08")
         thu = section("2025-01-09")
-        self.assertIn("一期（S1 + General）\n  问题总数 3 / 我方未结 1", wed)
-        self.assertIn("二期（S2）\n  问题总数 1 / 我方未结 1", wed)
-        self.assertEqual(wed.count("本周计划、整改、关闭或上报（去重） 1"),2)
-        self.assertIn("本周客户关闭 0 / 截至日已上报待核查 1", wed)
-        self.assertIn("一期（S1 + General）\n  问题总数 3 / 我方未结 0", thu)
-        self.assertIn("本周客户关闭 1 / 截至日已上报待核查 0", thu)
-        self.assertEqual(thu.count("本周计划、整改、关闭或上报（去重） 1"),2)
+        self.assertIn("一期（S1 + General）\n  问题清单总数 / 当前我方未关闭总数　3 / 1", wed)
+        self.assertIn("二期（S2）\n  问题清单总数 / 当前我方未关闭总数　1 / 1", wed)
+        self.assertEqual(wed.count("本周计划关闭　0 条"),2)  # 已上报、无排期的整改均排除。 / Reported and unscheduled work are excluded.
+        self.assertEqual(wed.count("待客户确认关闭（累计完成待上报）　0 条"),2)
+        self.assertIn("一期（S1 + General）\n  问题清单总数 / 当前我方未关闭总数　3 / 0", thu)
+        self.assertEqual(thu.count("本周已关闭　1 条"),1)
+        self.assertEqual(thu.count("本周计划关闭　1 条"),1)
         self.assertEqual(self.client.get("/api/"+path+"2025-01-13").status_code,400)
 
     def test_report_uses_each_dates_number_and_keeps_carryovers(self):
@@ -505,14 +507,81 @@ class WorkbenchTests(unittest.TestCase):
         text = report["text"]
         self.assertIn("我方未结 2 条，其中周前已在当前状态 1 条",text)
         self.assertIn("较上周末净增加 1 条",text)
-        self.assertIn("本周新增 0 条",text)
+        self.assertNotIn("本周新增问题梳理",text)
         self.assertIn("整改中 1 条，其中周前已在该状态 1 条",text)
         self.assertIn("完成待上报 1 条，其中周前已在该状态 0 条",text)
-        self.assertIn("跨周整改，开工于 2025-01-03",text)
+        self.assertNotIn("跨周整改，开工于 2025-01-03",text)
         self.assertNotIn("Outside cutoff",text)
         self.assertNotIn("#1351",text)
-        self.assertEqual(report["issue_refs"],{"1350a":self.a,"1350b":self.b})
+        self.assertEqual(report["issue_refs"],{"1350b":self.b})
         self.assertEqual(self.get("overview?week=2025-W02")["totals"]["ours"],3)
+
+    def phase_numbers(self, week, day, phase):
+        groups = self.get(f"report?week={week}&as_of={day}")["phases"]
+        return {m["label"]:[r["number"] for r in m["issues"]] for m in groups[phase]["metrics"]}
+
+    def test_working_forecast_can_move_across_iso_year_or_be_withdrawn_in_place(self):
+        """跨年改期和撤销可按旧截止日回看。 / Move a forecast across ISO years and replay earlier cutoffs."""
+        self.rows[0][0] = self.rows[1][0] = 1350
+        self.import_version("2025-01-03",self.rows)
+        self.move("working",day="2025-12-19",plan="2025-12-23",note="开工")
+        self.change(self.b,"transition",day="2025-12-19",to="ready",note="上周完成")
+        self.change(self.b,"transition",day="2025-12-22",to="ready",reference="复测报告")
+        week = "2025-W52"
+        ready = "待客户确认关闭（累计完成待上报）"
+        def numbers(day, phase=0):
+            return self.phase_numbers(week,day,phase)
+        self.assertEqual(numbers("2025-12-22")["本周计划关闭"],["1350a"])
+        self.assertEqual(numbers("2025-12-22",1)[ready],["1350b"])
+        self.assertEqual(numbers("2025-12-22",1)["本周计划关闭"],[])
+        initial = self.get(f"issues/{self.a}")
+        self.move("working",day="2025-12-23",plan="2026-W01")
+        self.assertEqual(self.get(f"issues/{self.a}/transition")["plan"],"2026-W01")
+        self.move("working",day="2025-12-23",note="工装就绪")
+        self.move("working",day="2025-12-23",plan="2026-W01",status=400)
+        self.move("working",day="2025-12-23",plan="2026-W02",revision=initial["revision"],status=409)
+        self.move("working",day="2025-12-24",plan="")
+        after = self.get(f"issues/{self.a}")
+        self.assertEqual(after["state_day"],"2025-12-19")
+        self.assertEqual(after["events"],initial["events"])
+        self.assertEqual([p["plan"] for p in after["plan_history"]],["","2026-W01","2025-12-23"])
+        self.assertEqual(numbers("2025-12-23")["下周计划解决"],["1350a"])
+        self.assertEqual(numbers("2025-12-23")["本周计划关闭"],[])
+        self.assertEqual(numbers("2025-12-24")["下周计划解决"],[])
+        self.move("ready",day="2025-12-24",note="现场完成")
+        self.assertEqual(numbers("2025-12-24")["本周计划关闭"],["1350a"])
+        self.move("reported",day="2025-12-25",note="已上报")
+        self.assertEqual(numbers("2025-12-25")["本周计划关闭"],[])
+        self.assertEqual(numbers("2025-12-25")[ready],[])
+
+    def test_phase_closure_reopening_and_genuine_new_customer_ids(self):
+        """逐条核验转责、重开、改号与新增。 / Audit transfers, reopenings, renumbering and genuine additions."""
+        self.rows[0][0] = 1350
+        self.import_version("2025-01-03",self.rows)
+        self.move("planned",day="2025-01-03",plan="2025-W02",note="本周解决")
+        self.rows[0][9] = "ZF"
+        self.rows[1][0] = 1350
+        extra = [1349,"2025-01-06","General","JF","QA","","Low","Additional item","","HAOSEN","","offen"]
+        above = [1351,"2025-01-06","General","AL","QA","","Low","Outside","","HAOSEN","","offen"]
+        rows = [*self.rows,extra,above]
+        self.import_version("2025-01-06",rows)
+        def numbers(day, phase=0):
+            return self.phase_numbers("2025-W02",day,phase)
+        self.assertEqual(numbers("2025-01-06")["本周新增问题梳理"],["1349"])
+        self.assertNotIn("本周新增问题梳理",numbers("2025-01-06",1))
+        self.assertEqual(numbers("2025-01-06")["本周已关闭"],["1350a"])
+        self.rows[0][-1] = "erledigt"
+        self.import_version("2025-01-07",rows)
+        self.assertEqual(numbers("2025-01-07")["本周计划关闭"],["1350a"])
+        self.assertEqual(numbers("2025-01-07")["本周已关闭"],["1350a"])
+        self.rows[0][9], self.rows[0][-1] = "HAOSEN","offen"
+        self.import_version("2025-01-08",rows)
+        self.move("working",day="2025-01-08",note="重开后尚未排期")
+        self.assertEqual(numbers("2025-01-08")["本周已关闭"],[])
+        self.assertEqual(numbers("2025-01-08")["本周计划关闭"],[])
+        self.assertEqual(numbers("2025-01-07")["本周已关闭"],["1350a"])
+        self.move("working",day="2025-01-08",plan="2025-W02")
+        self.assertEqual(numbers("2025-01-08")["本周计划关闭"],["1350a"])
 
     def test_edit_can_commit_during_excel_parse(self):
         """第二个连接在读取 Excel 时保存，导入匹配须看到其新状态。 / Match against a concurrent edit made during workbook parsing."""

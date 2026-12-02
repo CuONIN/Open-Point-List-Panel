@@ -43,7 +43,7 @@
 <path d="M 810 291 H 660 V 226" class="loop" marker-end="url(#return)"/>
 <text x="736" y="277" class="backtext" text-anchor="middle">确认重新开工</text>
 <text x="55" y="266" class="body" >计划中、整改中均可直接上报。</text>
-<text x="55" y="297" class="note" >完成待上报可直接转需返工。计划可原地改期。</text>
+<text x="55" y="297" class="note" >已列入计划和整改中均可原地更新预计解决周。</text>
 <text x="55" y="332" class="note">整改中、完成待上报或已上报待核查 → 客户新增较晚的行动且仍由我方跟踪 → 需返工。</text>
 <rect x="25" y="372" width="1270" height="288" rx="16" fill="#ffffff" stroke="#d5dfe2" stroke-width="1.5"/>
 <text x="50" y="408" class="head" >澄清、等待与谈判</text>

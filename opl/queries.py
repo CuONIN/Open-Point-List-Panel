@@ -11,7 +11,8 @@ from .lines import EOL
 from .people import CUSTOMER_NAMES, customer_author, internal_owner
 from .stations import short_agv_machine, station_label
 from .store import decode, iso_day, need_issue, number_map, today, week_bounds, week_of
-from .workflow import ARCHIVE, FOLLOWABLE, STATES, allowed, current_context, issue_owner, state_label
+from .workflow import (ARCHIVE, FOLLOWABLE, SCHEDULABLE, STATES, allowed, current_context,
+                       effective_plans, issue_owner, state_label)
 
 
 EOL_REPORT_MAX_NUMBER = 1350
@@ -51,9 +52,7 @@ def rows_at(conn, cutoff=None, only=None, *, source=False, activity=True):
     events={r["issue_id"]:r for r in conn.execute(
         "SELECT * FROM events WHERE id IN (SELECT MAX(id) FROM events WHERE day<=?"+
         predicate+" GROUP BY issue_id)",params)}
-    plans={}
-    for r in conn.execute("SELECT * FROM plans WHERE day<=?"+predicate+" ORDER BY day,id",params):
-        plans[r["issue_id"]]=r
+    plans=effective_plans(conn, cutoff, only)
     responses=latest_feedback(conn, cutoff, only) if activity else {}
     undo=defaultdict(list)
     if historical:
@@ -278,6 +277,12 @@ def add_related_numbers(conn, rows, numbers, cutoff):
         row["related"] = refs
 
 
+def number_key(row):
+    """按主编号和后缀槽排序。 / Sort by customer number and assigned suffix slot."""
+    suffix = row["number"][len(row["base"]):]
+    return (int(row["base"]) if row["base"].isdigit() else -1, len(suffix), suffix, row["id"])
+
+
 def filtered_issues(conn, params, *, source=False):
     """同维度取并集，维度间取交集，最后统一排序。 / Union values within each dimension, intersect dimensions, then sort."""
     week, start, end, week_end = week_context(params)
@@ -361,9 +366,6 @@ def filtered_issues(conn, params, *, source=False):
     order = params.get("sort") or "number_desc"
     if order not in ("number_asc","number_desc"):
         raise ValueError("编号排序须选择升序或降序。")
-    def number_key(row):
-        suffix = row["number"][len(row["base"]):]
-        return (int(row["base"]) if row["base"].isdigit() else -1, len(suffix), suffix, row["id"])
     rows.sort(key=number_key, reverse=order == "number_desc")
     add_related_numbers(conn, rows, numbers, cutoff)
     return rows, cutoff
@@ -589,22 +591,38 @@ def review_list(conn, page=1, limit=100, status="open"):
     return reviews,total
 
 
+PHASE_METRICS = {
+    "target": "本周计划关闭", "closed": "本周已关闭", "pending": "待客户确认关闭（累计完成待上报）",
+    "next": "下周计划解决", "new": "本周新增问题梳理",
+}
+
+
 def phase_summary(rows, summary):
-    """在周报范围内按期去重，跨周在改也算当周实施。 / Count each scoped issue once per phase, including ongoing work."""
-    states_this_week = defaultdict(set)
-    for event in summary["events"]:
-        states_this_week[event["issue_id"]].add(event["to_state"])
-    groups = {"一期（S1 + General）": Counter(), "二期（S2）": Counter()}
-    for row in rows:
+    """每条问题在每个指标内只出现一次，数量和可核对的编号共用同一清单。
+    Build each metric from distinct cutoff rows, sharing its membership with the drill-down.
+    """
+    new = {e["issue_id"] for e in summary["events"] if e["kind"] == "new"}
+    changed = {r["id"] for r in latest_changes(rows, summary["start"], summary["as_of"])}
+    next_week = week_of((date.fromisoformat(summary["end"]) + timedelta(days=1)).isoformat())
+    groups = {name:dict(total=0, open=0, **{k:[] for k in PHASE_METRICS})
+              for name in ("一期（S1 + General）", "二期（S2）")}
+    for row in sorted(rows, key=number_key):
         group = groups["二期（S2）" if row["area"] == "S2" else "一期（S1 + General）"]
-        weekly = states_this_week[row["id"]]
+        open_issue = our_open(row)
+        this_week = row["id"] in changed
+        closed = this_week and row["state"] in ARCHIVE
+        pending = open_issue and row["state"] == "ready"
+        scheduled_work = open_issue and row["state"] in SCHEDULABLE
         group["total"] += 1
-        group["open"] += our_open(row)
-        group["closed"] += "closed" in weekly
-        group["pending"] += row["state"] == "reported"
-        planned = scheduled(row, summary["week"])
-        working = row["state"] == "working" and summary["as_of"] >= summary["start"]
-        group["active"] += bool(planned or working or weekly.intersection({"closed", "reported"}))
+        group["open"] += open_issue
+        membership = {
+            "target": closed or (pending and this_week) or (scheduled_work and scheduled(row, summary["week"])),
+            "closed": closed, "pending": pending, "next": scheduled_work and scheduled(row, next_week),
+            "new": row["id"] in new,
+        }
+        for key, included in membership.items():
+            if included:
+                group[key].append({"id":row["id"], "number":row["number"]})
     return groups
 
 
@@ -620,19 +638,26 @@ def report(conn,params,line=EOL):
            f"{o['start']} 至 {o['end']}，统计截至 {o['as_of']}"]
     if line == EOL:
         lines.append(f"问题统计范围：客户主编号 ≤ {EOL_REPORT_MAX_NUMBER}，含同号后缀。")
-    lines.extend(["", f"我方未结 {t['ours']} 条，其中周前已在当前状态 {sum(o['carried'].values())} 条，{net}。客户未结 {t['customer']} 条。",
-           f"本周新增 {t['new']} 条，重开或责任转回 {t['reopened']} 条，客户关闭 {t['closed']} 条，转纯 ZF {t['transferred']} 条。","",
-           ("区域汇总" if line.phased else "工位汇总（多工位问题在各工位各计一次）")+"   未结 / High / Medium / Low"])
+        lines.append("本周计划关闭合并本周有效排期、本周新增且仍待上报、本周最终关闭，逐条去重。已关闭含客户关闭和转纯 ZF。")
+    lines.extend(["", f"我方未结 {t['ours']} 条，其中周前已在当前状态 {sum(o['carried'].values())} 条，{net}。客户未结 {t['customer']} 条。"])
+    phases = {}
+    if line.phased:
+        phases = phase_summary(indexed.values(), o)
+        lines.extend(["", f"分期统计（客户编号 ≤ {EOL_REPORT_MAX_NUMBER}，含同号后缀）"])
+        for phase, counts in phases.items():
+            lines.extend([phase, f"  问题清单总数 / 当前我方未关闭总数　{counts['total']} / {counts['open']}"])
+            for key, label in PHASE_METRICS.items():
+                entries = counts[key]
+                if key == "new" and not entries:
+                    continue
+                numbers = "　" + "、".join("#" + r["number"] for r in entries) if key == "new" else ""
+                lines.append(f"  {label}　{len(entries)} 条{numbers}")
+    else:
+        lines.append(f"本周新增 {t['new']} 条，重开或责任转回 {t['reopened']} 条，客户关闭 {t['closed']} 条，转纯 ZF {t['transferred']} 条。")
+    lines.extend(["", ("区域汇总" if line.phased else "工位汇总（多工位问题在各工位各计一次）")+"   未结 / High / Medium / Low"])
     group = "area" if line.phased else "station"
     for a in o[group+"s"]:
         lines.append(f"{a[group]}   {a['total']} / {a['High']} / {a['Medium']} / {a['Low']}")
-    if line.phased:
-        lines.extend(["", f"分期统计（客户编号 ≤ {EOL_REPORT_MAX_NUMBER}，含同号后缀）"])
-        for phase, counts in phase_summary(indexed.values(), o).items():
-            lines.extend([phase,
-                          f"  问题总数 {counts['total']} / 我方未结 {counts['open']}",
-                          f"  本周计划、整改、关闭或上报（去重） {counts['active']}",
-                          f"  本周客户关闭 {counts['closed']} / 截至日已上报待核查 {counts['pending']}"])
     lines.extend(["","截至日待跟进（含往周未结）"])
     for state, label in STATES.items():
         if state not in ARCHIVE and o["backlog"][state]:
@@ -645,8 +670,11 @@ def report(conn,params,line=EOL):
         lines.extend([f"{e['day']}  #{e['number']}  {e['station']}  {STATES.get(e['from_state'],'新增')} → {STATES[e['to_state']]}",
                       r["zh"] or "中文待译",r["problem"],f"{e['actor']} · {e['note']}"])
     if not o["events"]: lines.append("本周尚无状态变更。")
-    lines.extend(["","本周计划"])
-    for r in o["plans"]:
+    plans = o["plans"]
+    if line.phased:
+        plans = [r for r in plans if r["is_week_plan"] and r["state"] in SCHEDULABLE and our_open(r)]
+    lines.extend(["","本周有效排期" if line.phased else "本周计划"])
+    for r in plans:
         timing = []
         if r["is_week_plan"]:
             timing.append("计划 " + r["plan"])
@@ -656,12 +684,14 @@ def report(conn,params,line=EOL):
         note = r["plan_note"] if r["is_week_plan"] else ""
         lines.extend([f"#{r['number']}  {r['station']}  {' / '.join(timing)}  {owner}  {note}  · {r['state_label']}",
                       r["zh"] or "中文待译",r["problem"]])
-    if not o["plans"]: lines.append("本周尚无已登记计划。")
+    if not plans: lines.append("本周尚无已登记计划。")
     lines.extend(["","专项任务"])
     items=tasks(conn,o["week"])
     for task in items:
         lines.append(f"{task['title']}  {task['owner']}  {task['due']}  {task['status']}")
     if not items: lines.append("本周尚无专项任务。")
-    refs = {p["number"]:p["id"] for p in o["plans"]}
+    refs = {p["number"]:p["id"] for p in plans}
     refs.update({e["number"]:e["issue_id"] for e in o["events"]})
-    return dict(text="\n".join(lines),issue_refs=refs,start=o["start"],end=o["end"],as_of=o["as_of"])
+    breakdown = [{"phase":phase, "metrics":[{"label":label, "issues":counts[key]} for key,label in PHASE_METRICS.items()
+                                           if key != "new" or counts[key]]} for phase,counts in phases.items()]
+    return dict(text="\n".join(lines),issue_refs=refs,phases=breakdown,start=o["start"],end=o["end"],as_of=o["as_of"])

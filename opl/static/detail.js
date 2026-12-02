@@ -74,7 +74,7 @@ function historyView(d){
       (ev.id && ["meeting","manual_closed"].includes(ev.kind)?'<button class="text-btn" type="button" data-correct-event="'+esc(ev.id)+'">更正日期</button>':"")+(progress.get(ev.id) || []).join("")+'</article>';
   }).join(""):empty("尚无状态记录。","clock"));
   const plans=d.plan_history || [];
-  const planLog=plans.length?section("历次实施计划",plans.map(p=>'<article class="time-item"><div class="time-head"><b>'+esc(p.plan)+'</b><span>我方负责人 · '+esc(p.owner || p.tracker || "待分配")+'</span></div><p class="pre">'+esc(p.note)+'</p><small class="muted">'+esc([p.day,p.actor && "记录人 "+p.actor].filter(Boolean).join(" · "))+'</small></article>').join("")):"";
+  const planLog=plans.length?section("历次实施计划",plans.map(p=>'<article class="time-item"><div class="time-head"><b>'+esc(p.plan || "已撤销排期")+'</b><span>我方负责人 · '+esc(p.owner || p.tracker || "待分配")+'</span></div><p class="pre">'+esc(p.note)+'</p><small class="muted">'+esc([p.day,p.actor && "记录人 "+p.actor].filter(Boolean).join(" · "))+'</small></article>').join("")):"";
   const types={profile:"我方资料修改",order_change:"投产单号更新",plan:"计划调整",customer_diff:"客户字段变更",supplement:"豪森资料补充",relation:"问题关系变更",action_edit:"行动分段编辑",event_date:"历史日期更正",translation:"翻译",accepted_customer_actions:"接受客户行动"};
   const log=(d.audit || []).filter(x=>x.kind!=="state_progress").map(x=>'<details class="collapse"><summary>'+esc(x.day)+' · '+esc(types[x.kind] || x.kind)+' · '+esc(x.actor)+'</summary><pre class="summary-details">'+esc(auditText(x.payload))+'</pre></details>').join("");
   return history+planLog+(log?section("字段和资料变更",log):"");
@@ -127,7 +127,7 @@ const meetingActor=()=>field({key:"actor",label:"记录人",value:context.actor,
 const requestFields=(d,body)=>({...body,revision:d.revision});
 function destinationLabel(current,target){
   if(current!==target)return stateName(target);
-  if(target==="planned")return "调整计划日期／周（保持已列入计划）";
+  if(["planned","working"].includes(target))return "补充进展／调整排期（保持"+stateName(target)+"）";
   return target==="waiting"?"补充等待进展／投产单号":"补充跟进（保持"+stateName(target)+"）";
 }
 function transitionFields(d,target){
@@ -137,6 +137,7 @@ function transitionFields(d,target){
     if(target===d.state && !["note","order"].includes(item.key)){
       item.value=item.key==="plan"?d.plan:d.progress?.fields?.[item.key];
     }
+    if(item.key==="plan" && target!==d.state && d.plan)item.help+=" 当前排期："+d.plan;
     if(item.key==="order"){
       const previous=d.progress?.fields?.order;
       item.help=[d.order_no && "准备资料："+d.order_no,previous && "上次记录："+previous,"多个单号用逗号分隔。"].filter(Boolean).join("　");
@@ -175,13 +176,13 @@ export async function transition(id){
             });
           }
         }
-        btn.textContent=selected===d.state?(selected==="planned"?"保存改期":"保存跟进"):"确认状态变更";
+        btn.textContent=selected===d.state?"保存跟进":"确认状态变更";
         btn.disabled=!selected;
       });
     },async onSave(body){
       await api(idPath,{method:"POST",data:requestFields(d,body)});
       closeDialog(form.closest("dialog"));
-      const message=body.to!==d.state?"状态已更新":body.to==="planned"?"计划已调整":"跟进已记录";
+      const message=body.to!==d.state?"状态已更新":"跟进已记录";
       await updated(id,message,body.actor,{filtersChanged:false});
       return false; // 刷新期间可能已打开另一表单。 / Leave any subsequently opened form alone.
     }

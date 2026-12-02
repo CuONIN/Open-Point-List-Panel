@@ -173,12 +173,8 @@ def line_app(root, line):
         if i["created_day"] > day:
             raise LookupError("问题尚未在当前日期生效。")
         number = number_map(conn,uid).get((uid,i["base"]),i["base"])
-        plan = None
-        if state=="planned":
-            plan = conn.execute("SELECT plan FROM plans WHERE issue_id=? AND day<=? ORDER BY day DESC,id DESC LIMIT 1",
-                                (uid,day)).fetchone()
         return jsonify(id=uid,number=number,state=state,state_label=workflow.state_label(state,i["reason"]),
-                       revision=i["revision"],today=day,plan=plan[0] if plan else "",allowed=allowed,fields=[],
+                       revision=i["revision"],today=day,plan=workflow.effective_plan(conn,uid,day),allowed=allowed,fields=[],
                        order_no=decode(i["local"]).get("order_no",""),
                        progress=workflow.current_context(conn,uid) if state in workflow.FOLLOWABLE else {},
                        forms={s:workflow.form_fields(state,s) for s in allowed})
