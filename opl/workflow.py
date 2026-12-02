@@ -1,6 +1,8 @@
 """校验现场流转条件并保存有生效日的状态和实施计划。 / Validate meeting-driven transitions and store dated states and work plans."""
 
 # store 将状态、事件和修订号放在同一 SQLite 事务中。 / The store layer keeps state, events and revisions in one SQLite transaction.
+import re
+
 from .people import internal_owner
 from .store import (audit, decode, dump, edited_issue, iso_day, now, required, today,
                     week_bounds, week_of)
@@ -13,20 +15,29 @@ STATES = {
 }
 CLARIFY = ("clarify_zf", "approve_zf", "confirm_internal")
 ARCHIVE = ("closed", "zf_only")
+EXECUTION = ("planned", "working", "ready", "reported")
+# 这些阶段可原地跟进，仍属于同一次等待或核查。 / Follow up within the same waiting or review episode.
+FOLLOWABLE = (*CLARIFY, "waiting", "reported", "negotiate")
+RESOURCES = ("待投产", "物料", "停线／停电窗口", "供应商", "人力", "其他条件")
 ROUTES = {
-    "triage": ("planned", "working", "ready", *CLARIFY, "waiting"),
-    "planned": ("planned", "working", "ready", "reported", *CLARIFY, "waiting"),
-    "working": ("ready", "reported", *CLARIFY, "waiting"), "ready": ("reported", "rework", "working"),
-    "reported": ("rework",), "rework": ("planned", "working", *CLARIFY, "waiting"),
-    "waiting": ("planned", "working", *CLARIFY), "negotiate": ("triage",),
+    "triage": (*EXECUTION, *CLARIFY, "waiting"),
+    "planned": (*EXECUTION, *CLARIFY, "waiting"),
+    "working": ("ready", "reported", "planned", "rework", *CLARIFY, "waiting"),
+    "ready": ("reported", "rework", "working", *CLARIFY, "waiting"),
+    "reported": ("rework", "ready", *CLARIFY, "waiting"),
+    "rework": (*EXECUTION, *CLARIFY, "waiting"),
+    "waiting": (*EXECUTION, *CLARIFY),
+    "negotiate": ("triage", *EXECUTION, *CLARIFY, "waiting", "rework"),
     "closed": (), "zf_only": (),
 }
 for group in CLARIFY:
-    ROUTES[group] = tuple(s for s in ("triage", "planned", "working", "ready", *CLARIFY, "waiting") if s != group)
+    ROUTES[group] = tuple(s for s in ("triage", *EXECUTION, *CLARIFY, "waiting") if s != group)
 
 
 def allowed(state):
     choices = list(ROUTES[state])
+    if state in FOLLOWABLE:
+        choices.insert(0, state)
     if state not in (*ARCHIVE, "negotiate"):
         choices.append("negotiate")
     if state != "closed":
@@ -69,13 +80,46 @@ def record_owner(conn, issue_id, local, value, day, actor):
     audit(conn, issue_id, day, actor, "owner_change", {"old": old, "owner": value})
 
 
+NOTE_LABELS = {
+    "triage": "重新梳理的原因或下一步", "clarify_zf": "需客户澄清的问题",
+    "approve_zf": "提请客户确认的方案", "confirm_internal": "需内部确认的事项",
+    "waiting": "等待什么，影响哪项工作", "planned": "计划行动或改期原因",
+    "working": "本次开工或恢复的工作", "ready": "整改结果或待上报内容",
+    "reported": "已向客户上报的内容", "rework": "需返工的原因或验收差距",
+    "negotiate": "无法实施的原因及拟谈事项",
+}
+
+
 def form_fields(current, target):
-    """按目标生成统一批注表单。 / Build the shared comment form for a destination state."""
+    """界面与写入共用同一字段规则。 / Share destination-specific fields between rendering and validation."""
     if target not in allowed(current):
         raise ValueError("该问题当前不能切换到所选状态。")
     if target == "closed":
         return [field("evidence", "关闭批注（请注明客户确认凭据）", "textarea")]
-    fields = [field("note", "状态批注", "textarea")]
+    following = current == target and target in FOLLOWABLE
+    fields = [field("note", "本次跟进进展" if following else NOTE_LABELS[target], "textarea", required=not following)]
+    if following:
+        fields[0]["help"] = "可以只写进展。仅补单号、约期或对接信息时，系统会自动记录改动。"
+    if current == "reported" and target == "ready":
+        fields[0]["label"] = "撤回上报的原因及待补材料"
+    if target == "waiting":
+        fields.insert(0, field("resource", "等待事项", "select", options=RESOURCES))
+        fields.extend([field("order", "本次新增投产单号（已知时填写）", required=False),
+                       field("expected", "预计到货、到场或可用窗口日期", "date", False)])
+    if target in FOLLOWABLE:
+        fields.extend([field("contact", "对接人、部门或收件人", required=False),
+                       field("followup", "下次跟进日期", "date", False)])
+    if current == "waiting" and target != "waiting":
+        fields.extend([field("order", "本次新增投产单号", required=False),
+                       field("available_day", "条件实际落实日期", "date", False)])
+    if target == "working":
+        fields.append(field("executor", "现场执行人或班组", required=False))
+    if target == "reported":
+        fields.append(field("reference", "上报凭据（邮件主题或纪要编号）", required=False))
+    if target == "ready":
+        fields.append(field("reference", "实测记录或报告编号", required=False))
+    if target == "rework":
+        fields.append(field("next_step", "补做措施或复验要求", required=False))
     if target == "planned":
         rescheduling = current == "planned"
         fields.append(field("plan", "新计划日期或周" if rescheduling else "计划日期或周（可稍后安排）",
@@ -124,16 +168,96 @@ def supplied_owner(data):
     return required({"owner": internal_owner(value)}, "owner", "我方负责人")
 
 
+def episode_progress(conn, issue_id, event_id, earliest=False):
+    """按进入状态的事件号隔离多轮跟进。 / Bind updates to one entry event, even across same-day re-entry."""
+    order = "ASC" if earliest else "DESC"
+    return conn.execute(f"""SELECT day,payload FROM audit WHERE issue_id=? AND kind='state_progress'
+                      AND json_extract(payload,'$.event')=? ORDER BY day {order},id {order} LIMIT 1""",
+                        (issue_id, event_id)).fetchone()
+
+
+def current_context(conn, issue_id):
+    """读取本轮表单及最后一次跟进。 / Load the current episode's details, including legacy entry fields."""
+    event = conn.execute("SELECT id,day,note,payload FROM events WHERE issue_id=? ORDER BY id DESC LIMIT 1",
+                         (issue_id,)).fetchone()
+    progress = episode_progress(conn, issue_id, event["id"])
+    if progress:
+        payload = decode(progress["payload"])
+        return dict(event=event["id"], day=progress["day"], note=payload["note"], fields=payload["fields"])
+    return dict(event=event["id"], day=event["day"], note=event["note"], fields=decode(event["payload"]))
+
+
+def record_order(conn, issue_id, local, value, actor):
+    """追加现场单号供清单和派工单共用。 / Append distinct work orders to the shared issue and print profile."""
+    old = local.get("order_no", "")
+    def numbers(text):
+        return [s.strip() for s in re.split(r"[,，;；、\n]+", text) if s.strip()]
+    old_numbers, added = numbers(old), numbers(value)
+    if not added:
+        raise ValueError("请输入投产单号，多个单号可用逗号分隔。")
+    values = list(dict.fromkeys(old_numbers + added))
+    if len(values) > 1 and "待投产" in values:
+        values.remove("待投产")
+    if values == old_numbers:
+        return ""
+    local["order_no"] = "\n".join(values)
+    local["manual_fields"] = sorted(set(local.get("manual_fields", ())) | {"order_no"})
+    conn.execute("UPDATE issues SET local=? WHERE id=?", (dump(local), issue_id))
+    # 准备资料按录入日留痕，事件另存实际业务日。 / Profile edits are dated on entry; events retain their business date.
+    audit(conn, issue_id, today(), actor, "order_change", {"old": old, "order_no": local["order_no"]})
+    return "、".join(v for v in values if v not in old_numbers)
+
+
+def progress_note(fields, previous, payload, added_order):
+    """单号或约期本身即可说明进展。 / Turn structured edits into a readable note when no comment was entered."""
+    if payload.get("note"):
+        return payload["note"]
+    changes = ["新增投产单号　" + added_order] if added_order else []
+    for spec in fields:
+        key = spec["key"]
+        if key in ("note", "order"):
+            continue
+        value = payload.get(key, "")
+        if value != (previous.get(key) or ""):
+            changes.append(f"{spec['label']}　{value or '已清除'}")
+    if not changes:
+        raise ValueError("请填写本次进展，或更新至少一项跟进信息。")
+    return "\n".join(changes)
+
+
+def transition_values(fields, data, day):
+    """统一清洗、校验目标字段，兼容旧表单的额外信息。 / Validate the schema and preserve older clients' metadata."""
+    legacy = ("executor", "contact", "outcome", "expected", "followup", "resource", "order", "available_day", "obstacle")
+    values = {k: str(data[k]).strip() for k in legacy if data.get(k)}
+    for spec in fields:
+        key, label = spec["key"], spec["label"]
+        value = required(data, key, label) if spec["required"] else str(data.get(key) or "").strip()
+        if value and spec["type"] == "date":
+            value = iso_day(value, label)
+        if value and spec["type"] == "plan":
+            value = valid_plan(value)
+        if spec.get("options") and value not in spec["options"]:
+            raise ValueError(f"请选择有效的{label}。")
+        if value:
+            values[key] = value
+    if values.get("available_day", "") > day:
+        raise ValueError("条件实际落实日期不能晚于本次记录的实际发生日期。")
+    return values
+
+
 def transition(conn, issue_id, data):
-    """一次批注对应一次状态事件；同状态改期单列。 / Store one comment per transition and schedule changes separately."""
+    """分开记录流转、改期与同状态跟进。 / Keep transitions, rescheduling and follow-ups distinct."""
     issue = edited_issue(conn, issue_id, data)
     current, target = issue["state"], data.get("to", "")
-    form_fields(current, target)
+    fields = form_fields(current, target)
     if current == target == "planned":
         return reschedule(conn, issue_id, data)
     day, actor = meeting_stamp(data)
     if day < issue["state_day"]:
         raise ValueError("状态日期早于上次状态事件。可补录为历史反馈，或先更正相应事件日期。")
+    context = current_context(conn, issue_id) if current in FOLLOWABLE else None
+    if context and day < context["day"]:
+        raise ValueError("实际发生日期早于本轮最近的跟进。可将更早的信息补录为历史反馈。")
     if target == "closed":
         evidence = required({"evidence": data.get("evidence") or data.get("note")}, "evidence", "客户确认凭据")
         append_event(conn, issue_id, current, target, day, actor, "现场确认关闭：" + evidence,
@@ -141,18 +265,34 @@ def transition(conn, issue_id, data):
         return
 
     # 旧客户端的上报表单可用接收凭据作为批注，附加字段仍存档。 / Keep evidence and optional details from older clients.
-    note = data.get("note") or (data.get("contact") if target == "reported" else "")
-    note = required({"note": note}, "note", "状态批注")
-    legacy_keys = ("executor", "contact", "outcome", "expected", "followup", "resource", "order", "available_day", "obstacle")
-    payload = {key: data[key] for key in legacy_keys if data.get(key)}
-    payload["note"] = note
+    note = data.get("note") or (data.get("contact") if target == "reported" and current != target else "")
+    following = current == target
+    submitted = {**data, "note": note}
+    if following:
+        # 省略沿用，显式留空可清除旧约期；新增单号只处理本次输入。 / Missing fields carry forward; blanks clear old estimates.
+        defaults = {f["key"]: context["fields"].get(f["key"], "") for f in fields if f["key"] not in ("note", "order")}
+        if target == "waiting" and data.get("resource", defaults.get("resource")) != defaults.get("resource"):
+            for key in ("expected", "followup", "contact"):
+                defaults.pop(key, None)
+        submitted = {**defaults, **submitted}
+    payload = transition_values(fields, submitted, day)
     local = decode(issue["local"])
     owner = supplied_owner(data)
     if owner:
         record_owner(conn, issue_id, local, owner, day, actor)
         payload["owner"] = owner
-    if target == "planned" and data.get("plan"):
-        payload["plan"] = valid_plan(data["plan"])
+    added_order = ""
+    if payload.get("order") and "waiting" in (current, target):
+        added_order = record_order(conn, issue_id, local, payload["order"], actor)
+    if following:
+        note = progress_note(fields, context["fields"], payload, added_order)
+        details = {k:v for k,v in payload.items() if k != "note"}
+        audit(conn, issue_id, day, actor, "state_progress",
+              dict(event=context["event"], state=target, fields=details, note=note))
+        conn.execute("UPDATE issues SET revision=revision+1 WHERE id=?", (issue_id,))
+        return
+    note = payload["note"]
+    if target == "planned" and payload.get("plan"):
         add_plan(conn, issue_id, day, payload["plan"], owner or issue_owner(local), note, actor)
     append_event(conn, issue_id, current, target, day, actor, note, "meeting", payload)
 
@@ -193,8 +333,14 @@ def correct_event(conn, issue_id, event_id, data):
             raise ValueError("客户版本日期请通过版本记录核对。")
         if (pos and rows[pos-1]["day"] > day) or (pos+1 < len(rows) and rows[pos+1]["day"] < day):
             raise ValueError("更正后日期与前后状态顺序冲突。")
-        conn.execute("UPDATE events SET day=? WHERE id=?",(day,event_id))
+        first = episode_progress(conn, issue_id, event_id, earliest=True)
+        previous = episode_progress(conn, issue_id, rows[pos-1]["id"]) if pos else None
+        if (first and day > first["day"]) or (previous and day < previous["day"]):
+            raise ValueError("更正后的日期与已登记的状态跟进顺序冲突。")
         payload = decode(row["payload"])
+        if payload.get("available_day", "") > day:
+            raise ValueError("更正后的日期早于已记录的条件实际落实日期。")
+        conn.execute("UPDATE events SET day=? WHERE id=?",(day,event_id))
         if row["to_state"] == "planned" and payload.get("plan"):
             planrow = conn.execute("""SELECT id FROM plans WHERE issue_id=? AND day=? AND plan=?
                                    AND actor=? AND note=? ORDER BY ABS(julianday(recorded)-julianday(?)) LIMIT 1""",

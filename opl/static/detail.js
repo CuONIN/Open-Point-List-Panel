@@ -5,6 +5,7 @@ let current=null, tab="overview", loadSeq=0, detailRequest, transitionRequest;
 const tabs=[["overview","问题详情"],["actions","客户行动"],["feedback","现场反馈"],["history","状态历史"],["relations","关联问题"],["versions","客户版本"]];
 const names={detail:"主问题／明细",duplicate:"重复问题",similar:"相似问题"};
 const fieldNames={station:"工位",machine:"机器号",avo:"AVO",problem:"问题原文",zh:"中文译文",department:"部门",category:"类别",priority:"优先级",responsible:"客户责任方",status:"客户状态",customer_status:"客户状态",due:"客户截止日",action:"客户行动",owner:"我方负责人",people:"整改人数／工种",work_time:"原表整改时间",order_no:"投产单号",remark:"客户备注",plan:"我方计划",no:"客户号",number:"客户号",actor:"记录人",note:"备注",recorded_at:"录入时间"};
+const workflowNames={resource:"等待事项",expected:"预计条件落实日期",followup:"下次跟进日期",order:"本次登记单号",obstacle:"实施阻碍",outcome:"处理结论",available_day:"条件落实日期",executor:"执行人",contact:"对接人或凭据",reference:"凭据或记录编号",next_step:"补做措施或复验要求"};
 function lineBtn(action,label,glyph="",cls="btn small-btn"){return '<button type="button" class="'+cls+'" data-detail="'+action+'">'+(glyph?icon(glyph):"")+esc(label)+'</button>';}
 function section(title,body,tools=""){return '<section class="detail-block"><div class="card-head"><h3>'+esc(title)+'</h3><div class="tools">'+tools+'</div></div>'+body+'</section>';}
 function bilingual(original,zh,en){
@@ -38,9 +39,11 @@ function summaryView(d){
   const hintsByCode={"1":"问题需与 ZF 澄清","2":"已有措施待 ZF 确认","3":"内部确认","4":"待投产","5":"无计划"};
   const hint=hintsByCode[String(d.hint)]?String(d.hint)+" · "+hintsByCode[String(d.hint)]:d.hint;
   const hints=(hint || d.note)?section("豪森原表提示",definitionGrid([["分类提示",hint || "—"],["我方备注",d.note || "—"]])):"";
+  const progress=d.progress?section("当前跟进",definitionGrid([["最近记录",d.progress.day],["进展",d.progress.note],
+    ...Object.entries(d.progress.fields).filter(([k,v])=>workflowNames[k] && v).map(([k,v])=>[workflowNames[k],v])])):"";
   return section("问题描述",bilingual(d.problem,d.zh,d.en),lineBtn("profile","编辑我方资料","edit"))+
     section("责任与日期",details,["closed","zf_only"].includes(d.state)?"":lineBtn("plan",d.plan?"调整计划":"登记计划","calendar"))+
-    hints+section("准备信息",prep)+section("关联附件",d.attachments?.length?attachments(d.attachments):empty("尚无关联附件。","image"),lineBtn("feedback","添加反馈","plus"));
+    progress+hints+section("准备信息",prep)+section("关联附件",d.attachments?.length?attachments(d.attachments):empty("尚无关联附件。","image"),lineBtn("feedback","添加反馈","plus"));
 }
 function actionView(d) {
   const entries=d.actions || [];
@@ -54,18 +57,26 @@ function feedbackView(d){
 }
 function historyView(d){
   const events=d.events || [];
-  const keys={...fieldNames,resource:"等待事项",expected:"确认约期",followup:"下次跟进日",order:"物料单号",obstacle:"实施阻碍",outcome:"处理结论",available_day:"确认条件日期",executor:"执行人",contact:"对接人或凭据",basis:"日期依据",version:"来源版本",action_date:"客户行动日期",action_text:"客户行动原文",comparison_date:"上版对比日期"};
+  const keys={...fieldNames,...workflowNames,basis:"日期依据",version:"来源版本",action_date:"客户行动日期",action_text:"客户行动原文",comparison_date:"上版对比日期"};
+  const progress=new Map();
+  for(const entry of d.audit || []){
+    if(entry.kind!=="state_progress")continue;
+    const p=entry.payload, updates=progress.get(p.event) || [];
+    updates.push('<div class="detail-block"><b>'+esc(entry.day)+' · 跟进</b>　'+esc(entry.actor)+'<p class="pre">'+esc(p.note)+'</p>'+
+      '<small>'+Object.entries(p.fields).map(([k,v])=>esc(keys[k] || k)+" · "+esc(v)).join("　")+'</small></div>');
+    progress.set(p.event,updates);
+  }
   const history=section("我方状态历史",events.length?events.map(ev=>{
     const data=Object.entries(normalizeOwner(ev.payload || {})).filter(([k,v])=>v && k!=="note" && !(ev.kind==="manual_closed" && k==="evidence"));
     return '<article class="time-item"><div class="time-head"><b>'+esc(ev.day || "日期待核")+'</b>'+ (ev.from_state?statePill(ev.from_state)+icon("arrow"):"")+statePill(ev.to_state || ev.state)+'<span>'+esc(ev.actor || "导入")+'</span></div><p class="pre">'+esc(ev.note || "")+'</p>'+
       (data.length?'<div class="cell-sub">'+data.map(([k,v])=>esc(keys[k] || k)+" · "+esc(brief(v))).join("　")+'</div>':"")+
       (ev.recorded?'<small class="muted">录入 '+esc(ev.recorded)+'</small>':"")+
-      (ev.id && ["meeting","manual_closed"].includes(ev.kind)?'<button class="text-btn" type="button" data-correct-event="'+esc(ev.id)+'">更正日期</button>':"")+'</article>';
+      (ev.id && ["meeting","manual_closed"].includes(ev.kind)?'<button class="text-btn" type="button" data-correct-event="'+esc(ev.id)+'">更正日期</button>':"")+(progress.get(ev.id) || []).join("")+'</article>';
   }).join(""):empty("尚无状态记录。","clock"));
   const plans=d.plan_history || [];
   const planLog=plans.length?section("历次实施计划",plans.map(p=>'<article class="time-item"><div class="time-head"><b>'+esc(p.plan)+'</b><span>我方负责人 · '+esc(p.owner || p.tracker || "待分配")+'</span></div><p class="pre">'+esc(p.note)+'</p><small class="muted">'+esc([p.day,p.actor && "记录人 "+p.actor].filter(Boolean).join(" · "))+'</small></article>').join("")):"";
-  const types={profile:"我方资料修改",plan:"计划调整",customer_diff:"客户字段变更",supplement:"豪森资料补充",relation:"问题关系变更",action_edit:"行动分段编辑",event_date:"历史日期更正",translation:"翻译",accepted_customer_actions:"接受客户行动"};
-  const log=(d.audit || []).map(x=>'<details class="collapse"><summary>'+esc(x.day)+' · '+esc(types[x.kind] || x.kind)+' · '+esc(x.actor)+'</summary><pre class="summary-details">'+esc(auditText(x.payload))+'</pre></details>').join("");
+  const types={profile:"我方资料修改",order_change:"投产单号更新",plan:"计划调整",customer_diff:"客户字段变更",supplement:"豪森资料补充",relation:"问题关系变更",action_edit:"行动分段编辑",event_date:"历史日期更正",translation:"翻译",accepted_customer_actions:"接受客户行动"};
+  const log=(d.audit || []).filter(x=>x.kind!=="state_progress").map(x=>'<details class="collapse"><summary>'+esc(x.day)+' · '+esc(types[x.kind] || x.kind)+' · '+esc(x.actor)+'</summary><pre class="summary-details">'+esc(auditText(x.payload))+'</pre></details>').join("");
   return history+planLog+(log?section("字段和资料变更",log):"");
 }
 function relationView(d){
@@ -114,6 +125,28 @@ async function updated(id,message,actor,{filtersChanged=true}={}) {
 }
 const meetingActor=()=>field({key:"actor",label:"记录人",value:context.actor,placeholder:"未署名"});
 const requestFields=(d,body)=>({...body,revision:d.revision});
+function destinationLabel(current,target){
+  if(current!==target)return stateName(target);
+  if(target==="planned")return "调整计划日期／周（保持已列入计划）";
+  return target==="waiting"?"补充等待进展／投产单号":"补充跟进（保持"+stateName(target)+"）";
+}
+function transitionFields(d,target){
+  const primary=[], optional=[];
+  for(const spec of d.forms[target] || []){
+    const item={...spec};
+    if(target===d.state && !["note","order"].includes(item.key)){
+      item.value=item.key==="plan"?d.plan:d.progress?.fields?.[item.key];
+    }
+    if(item.key==="order"){
+      const previous=d.progress?.fields?.order;
+      item.help=[d.order_no && "准备资料："+d.order_no,previous && "上次记录："+previous,"多个单号用逗号分隔。"].filter(Boolean).join("　");
+    }
+    const visible=item.required || target==="waiting" || ["note","plan"].includes(item.key);
+    (visible?primary:optional).push(field(item));
+  }
+  if(optional.length)primary.push('<details class="wide collapse"><summary>补充信息（选填）</summary><div class="form-grid">'+optional.join("")+'</div></details>');
+  return primary.join("");
+}
 // 一次取得全部可达状态的字段；提交成功后再刷新筛选结果。 / Load reachable forms once and refresh the results after a successful write.
 export async function transition(id){
   transitionRequest?.abort();
@@ -125,20 +158,31 @@ export async function transition(id){
   if(!d.forms){toast("请重新启动 OPL 本地服务，加载新版状态编辑器。");return;}
   if(!allowed.length){toast("该状态由客户生效版本判定。");return;}
   const form=dialogForm({title:"更改状态 · #"+d.number,submit:"确认状态变更",
-    body:'<div class="flow-line" style="margin-bottom:14px"><span class="muted">当前状态</span>'+statePill(d.state,d.state_label)+'</div><div class="form-grid">'+field({key:"to",label:"转入状态",type:"select",required:true,opts:allowed.map(x=>[x,x==="planned" && d.state==="planned"?"调整计划日期／周（保持已列入计划）":stateName(x)]),wide:true})+meetingActor()+dayField(d.today)+'</div><div class="divider"></div><div class="form-grid" data-transition-fields></div>',
+    body:'<div class="flow-line" style="margin-bottom:14px"><span class="muted">当前状态</span>'+statePill(d.state,d.state_label)+'</div><div class="form-grid">'+field({key:"to",label:"转入状态或跟进操作",type:"select",required:true,opts:allowed.map(x=>[x,destinationLabel(d.state,x)]),wide:true})+meetingActor()+dayField(d.today)+'</div><div class="divider"></div><div class="form-grid" data-transition-fields></div>',
     onMount(f){
       f.elements.to.addEventListener("change",()=>{
         const selected=f.elements.to.value, target=f.querySelector("[data-transition-fields]"), btn=f.querySelector('[type=submit]');
         const dayLabel=f.elements.day.closest("label").querySelector("span");
         dayLabel.firstChild.textContent=selected==="closed"?"客户确认关闭日期":"实际发生日期";
-        const specs=d.forms[selected] || [];
-        target.innerHTML=specs.map(spec=>spec.key==="plan" && d.state==="planned" ? field({...spec,value:d.plan}) : field(spec)).join("");
+        target.innerHTML=transitionFields(d,selected);
+        if(selected==="waiting" && d.state==="waiting"){
+          const previous=d.progress?.fields || {};
+          for(const key of ["expected","followup","contact"]){
+            const input=f.elements[key];
+            input.oninput=()=>{input.dataset.edited="1";};
+            f.elements.resource.addEventListener("change",()=>{
+              if(!input.dataset.edited)input.value=f.elements.resource.value===previous.resource?(previous[key] || ""):"";
+            });
+          }
+        }
+        btn.textContent=selected===d.state?(selected==="planned"?"保存改期":"保存跟进"):"确认状态变更";
         btn.disabled=!selected;
       });
     },async onSave(body){
       await api(idPath,{method:"POST",data:requestFields(d,body)});
       closeDialog(form.closest("dialog"));
-      await updated(id,d.state==="planned" && body.to==="planned"?"计划已调整":"状态已更新",body.actor,{filtersChanged:false});
+      const message=body.to!==d.state?"状态已更新":body.to==="planned"?"计划已调整":"跟进已记录";
+      await updated(id,message,body.actor,{filtersChanged:false});
       return false; // 刷新期间可能已打开另一表单。 / Leave any subsequently opened form alone.
     }
   });
@@ -146,7 +190,7 @@ export async function transition(id){
 }
 function editProfile(d){
   const fields=[["owner","我方负责人"],["people","整改人数／工种"],["work_time","原表整改时间"],["order_no","投产单号"],["zh","中文问题描述"],["en","英文译文（德文来源适用）"]];
-  dialogForm({title:"编辑我方资料 · #"+d.number,body:'<div class="form-grid">'+actorField()+fields.map(([key,label])=>field({key,label,value:(key==="owner"?d.owner || d.tracker:d[key]) || "",type:["zh","en"].includes(key)?"textarea":"text"})).join("")+'</div>',
+  dialogForm({title:"编辑我方资料 · #"+d.number,body:'<div class="form-grid">'+actorField()+fields.map(([key,label])=>field({key,label,value:(key==="owner"?d.owner || d.tracker:d[key]) || "",type:["zh","en","order_no"].includes(key)?"textarea":"text"})).join("")+'</div>',
     async onSave(v){await api("issues/"+d.id+"/profile",{method:"POST",data:requestFields(d,v)});await updated(d.id,"我方资料已保存",v.actor);}});
 }
 function editPlan(d){

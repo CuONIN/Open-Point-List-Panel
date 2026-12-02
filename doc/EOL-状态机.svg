@@ -25,7 +25,7 @@
 <text x="1273" y="57" class="tag" text-anchor="end">ZF Saarbrücken   /   EOL</text>
 <rect x="25" y="102" width="1270" height="254" rx="16" fill="#ffffff" stroke="#d5dfe2" stroke-width="1.5"/>
 <text x="50" y="137" class="head" >现场主流程</text>
-<text x="233" y="135" class="note" >使用者从问题行选择下一状态，写一条批注后生效。</text>
+<text x="233" y="135" class="note" >按现场结论选择下一状态，填写对应事项和发生日期。</text>
 <rect x="53" y="153" width="202" height="67" rx="12" fill="#f1f5f9" stroke="#a6b5c6" stroke-width="1.5"/><text x="154" y="181" class="state" text-anchor="middle">待梳理</text><text x="154" y="206" class="small" text-anchor="middle">新增、存量或重新评估</text>
 <rect x="306" y="153" width="202" height="67" rx="12" fill="#eef4fd" stroke="#97b4db" stroke-width="1.5"/><text x="407" y="181" class="state" text-anchor="middle">已列入计划</text><text x="407" y="206" class="small" text-anchor="middle">计划日期或带年份的周</text>
 <rect x="559" y="153" width="202" height="67" rx="12" fill="#e5f4ed" stroke="#80b8a4" stroke-width="1.5"/><text x="660" y="181" class="state" text-anchor="middle">整改中</text><text x="660" y="206" class="small" text-anchor="middle">登记开工批注及日期</text>
@@ -52,12 +52,12 @@
 <text x="71" y="459" class="cardhead" >澄清与确认</text>
 <text x="71" y="489" class="body" >待 ZF 澄清问题  ·  说明具体疑点</text>
 <text x="71" y="517" class="body" >待 ZF 确认方案  ·  提交拟实施措施</text>
-<text x="71" y="545" class="body" >待内部确认  ·  指定内部对接方</text>
-<text x="71" y="587" class="small" >在目标状态批注中记录本次进展。</text>
+<text x="71" y="545" class="body" >待内部确认  ·  写明待决事项</text>
+<text x="71" y="587" class="small" >可原地跟进，补对接人和下次联系日。</text>
 <rect x="489" y="429" width="389" height="187" rx="12" fill="#f1f7f4" stroke="#c0d5c9" stroke-width="1.5"/>
 <text x="508" y="459" class="cardhead" >等待实施条件</text>
 <text x="508" y="490" class="body" >待投产、物料、施工窗口、供应商或人力</text>
-<text x="508" y="519" class="body" >记已知单号、约期或下次跟进日。</text>
+<text x="508" y="519" class="body" >选等待事项，单号和约期可原地补录。</text>
 <text x="508" y="559" class="note" >条件具备后填写转入状态的批注</text>
 <text x="508" y="587" class="body" >→ 已列入计划／整改中</text>
 <rect x="895" y="429" width="372" height="187" rx="12" fill="#faf3eb" stroke="#decbb6" stroke-width="1.5"/>
@@ -65,7 +65,7 @@
 <text x="914" y="490" class="body" >从任一跟踪状态进入。</text>
 <text x="914" y="519" class="body" >在批注中说明拟谈事项。</text>
 <text x="914" y="559" class="note" >会议记录谈判结论后</text>
-<text x="914" y="587" class="body" >→ 待梳理</text>
+<text x="914" y="587" class="body" >→ 重新梳理或按结论恢复执行</text>
 <text x="54" y="642" class="note" >可转入各分支的起点、切换澄清对象及上报前补做等完整路径，见开发设计中的人工流转矩阵。</text>
 <rect x="25" y="676" width="1270" height="300" rx="16" fill="#ffffff" stroke="#d5dfe2" stroke-width="1.5"/>
 <text x="50" y="713" class="head" >关闭与责任转移</text>

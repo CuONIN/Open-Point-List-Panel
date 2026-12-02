@@ -179,6 +179,8 @@ def line_app(root, line):
                                 (uid,day)).fetchone()
         return jsonify(id=uid,number=number,state=state,state_label=workflow.state_label(state,i["reason"]),
                        revision=i["revision"],today=day,plan=plan[0] if plan else "",allowed=allowed,fields=[],
+                       order_no=decode(i["local"]).get("order_no",""),
+                       progress=workflow.current_context(conn,uid) if state in workflow.FOLLOWABLE else {},
                        forms={s:workflow.form_fields(state,s) for s in allowed})
 
     @app.post("/api/issues/<int:uid>/events/<int:eid>")

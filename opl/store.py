@@ -154,6 +154,9 @@ def initialize(conn):
     conn.execute("PRAGMA journal_mode=WAL")
     if version == 0:
         conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+    # 仅索引现场跟进，老库首次打开时自动建立。 / Index episode notes in existing and newly created databases.
+    conn.execute("""CREATE INDEX IF NOT EXISTS progress_episode
+                    ON audit(issue_id,json_extract(payload,'$.event'),day,id) WHERE kind='state_progress'""")
     if version < 2:
         # 将已建库的工位和负责人同步到现场口径。 / Upgrade derived data without changing Excel snapshots or workflow events.
         from .people import internal_owner

@@ -24,6 +24,43 @@ async function main() {
     const issue = page.locator(".desktop-issues [data-issue]").first();
     await issue.click();
     await page.locator("#detail-dialog[open]").getByText("PAL fixture",{exact:true}).waitFor();
+    const drawer=page.locator("#detail-dialog"), edit=page.locator("#edit-dialog");
+    async function selectState(to){
+      await drawer.locator("[data-transition]").click();
+      await edit.locator("[name=to]").selectOption(to);
+    }
+    async function saveNote(note){
+      await edit.locator("[name=note]").fill(note);
+      await edit.locator("[type=submit]").click();
+      await edit.waitFor({state:"hidden"});
+    }
+    await selectState("waiting");
+    assert(await edit.locator("[name=resource]").evaluate(el=>el.required));
+    await edit.locator("[name=resource]").selectOption("物料");
+    await edit.locator("[name=expected]").fill("2027-01-05");
+    await saveNote("等待检具支架");
+    await drawer.getByText("等待检具支架",{exact:true}).waitFor();
+    await selectState("waiting");
+    assert.equal(await edit.locator("[name=resource]").inputValue(),"物料");
+    assert.equal(await edit.locator("[name=expected]").inputValue(),"2027-01-05");
+    await edit.locator("[name=contact]").fill("采购组");
+    await edit.locator("[name=resource]").selectOption("供应商");
+    assert.equal(await edit.locator("[name=expected]").inputValue(),"");
+    assert.equal(await edit.locator("[name=contact]").inputValue(),"采购组");
+    await edit.locator("[name=resource]").selectOption("物料");
+    assert.equal(await edit.locator("[name=expected]").inputValue(),"2027-01-05");
+    await edit.locator("[name=order]").fill("PAL-WO-28");
+    await saveNote("");
+    await drawer.getByText(/新增投产单号\s+PAL-WO-28/).waitFor();
+    await drawer.locator("[data-detail-tab=history]").click();
+    await drawer.getByText(/新增投产单号\s+PAL-WO-28/).waitFor();
+    await selectState("working");
+    await edit.getByText("补充信息（选填）",{exact:true}).click();
+    await edit.locator("[name=executor]").fill("装配班组");
+    await saveNote("支架到位，开始安装");
+    await drawer.getByText("支架到位，开始安装",{exact:true}).waitFor();
+    await drawer.locator("[data-detail-tab=overview]").click();
+    await drawer.getByText("PAL-WO-28",{exact:true}).waitFor();
     await page.keyboard.press("Escape");
     await page.locator('[data-nav=report]').click();
     await page.getByText(/工位汇总/, {exact:false}).last().waitFor();

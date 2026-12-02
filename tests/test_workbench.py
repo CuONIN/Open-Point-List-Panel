@@ -266,6 +266,73 @@ class WorkbenchTests(unittest.TestCase):
         for issue in (uid,self.b):
             self.assertEqual(self.get(f"issues/{issue}")["state"],"reported")
 
+    def test_wait_for_material_add_order_across_weeks_then_start(self):
+        """验证单号、跟进和开工三种记账口径。 / Separate order registration, follow-up and actual work start."""
+        self.change(self.a,"profile",order_no="待投产")
+        for bad in ({}, {"resource":"未知值"}, {"resource":"物料","expected":"2025-02-31"}):
+            self.move("waiting",day="2025-01-03",note="缺少支架",status=400,**bad)
+        self.move("waiting",day="2025-01-03",resource="物料",note="缺少支架")
+        initial = self.get(f"issues/{self.a}")
+        self.move("waiting",order="WO-15,WO-16",expected="2025-01-08")
+        self.assertIn("新增投产单号　WO-15、WO-16",self.get(f"issues/{self.a}")["progress"]["note"])
+        self.move("waiting",order="WO-16",status=400)
+        self.move("waiting",order="WO-16",followup="2025-01-09",note="今天已催货")
+        item = self.get(f"issues/{self.a}")
+        self.assertEqual((item["state_day"],item["events"]),("2025-01-03",initial["events"]))
+        self.assertEqual((item["order_no"],item["latest"]),("WO-15\nWO-16","今天已催货"))
+        self.assertEqual(item["progress"]["fields"]["expected"],"2025-01-08")
+        self.assertEqual(self.get("overview?week=2025-W02")["carried"].get("waiting"),1)
+        self.assertEqual(self.get("issues?mode=latest&week=2025-W02&state=waiting")["total"],0)
+        printable = print_data(self.conn,{"q":"1405a"})[1][0]["print_fields"]
+        self.assertIn("WO-15\nWO-16",printable[-1])
+        self.assertIn("今天已催货",printable[-2])
+        self.move("waiting",status=409,revision=initial["revision"],order="WO-stale",note="过时页面")
+        self.move("working",day="2025-01-05",note="日期早于催货",status=400)
+        self.move("waiting",order="；",note="无有效单号",status=400)
+        self.move("working",day="2025-01-08",available_day="2025-01-10",order="WO-invalid",note="未到货",status=400)
+        self.change(self.a,f"events/{initial['events'][0]['id']}",day="2025-01-07",note="跨越跟进",status=400)
+        self.move("working",day="2025-01-08",available_day="2025-01-08",order="WO-17",note="到货后安装")
+        item = self.get(f"issues/{self.a}")
+        self.assertEqual(item["order_no"],"WO-15\nWO-16\nWO-17")
+        self.change(self.a,f"events/{item['events'][0]['id']}",day="2025-01-07",note="早于实际到货",status=400)
+        self.assertNotIn("progress",item)
+        self.assertEqual(self.get("overview?week=2025-W02")["counts"]["working"],1)
+        self.move("waiting",day="2025-01-08",resource="停线／停电窗口",note="等待试车时间")
+        next_round = self.get(f"issues/{self.a}")["progress"]
+        self.assertNotEqual(next_round["event"], initial["progress"]["event"])
+        self.assertNotIn("expected",next_round["fields"])
+        self.move("waiting",day="2025-01-08",resource="供应商",note="换为等服务人员")
+        self.assertNotIn("expected",self.get(f"issues/{self.a}")["progress"]["fields"])
+
+    def test_review_withdrawal_followup_and_legacy_waiting(self):
+        """验证核查分流和旧等待记录补全。 / Distinguish report withdrawal from rework and enrich a legacy wait."""
+        self.move("reported",contact="会议纪要A")
+        self.move("reported",contact="会议纪要A",status=400)
+        self.move("reported",reference="邮件 48",followup="2025-01-10",note="客户已收到")
+        data = self.get(f"issues/{self.a}")
+        self.assertEqual(data["progress"]["fields"]["contact"],"会议纪要A")
+        self.assertEqual(data["progress"]["fields"]["reference"],"邮件 48")
+        self.move("ready",note="撤回，补充照片再上报",reference="TEST-38")
+        self.move("rework",note="复查发现仍需调整",next_step="用量具再次验收")
+        events = self.get(f"issues/{self.a}")["events"]
+        self.assertEqual(events[0]["payload"]["next_step"],"用量具再次验收")
+        self.assertEqual(events[1]["payload"]["reference"],"TEST-38")
+        self.move("reported",note="调整后现场演示并直接上报")
+        self.move("clarify_zf",note="客户要求核实测点")
+        self.move("negotiate",note="现有图纸无法实施")
+        self.move("waiting",resource="物料",note="等连接器")
+        # 模拟旧版仅存批注的已有效等待。 / Simulate an existing note-only waiting entry.
+        with writing(self.conn):
+            self.conn.execute("UPDATE events SET payload='{}' WHERE id=(SELECT MAX(id) FROM events WHERE issue_id=?)",(self.a,))
+        self.move("waiting",resource="物料",expected="2025-01-12",order="AL-1",note="已收到供应商回单")
+        self.move("waiting",resource="停线／停电窗口",note="物料已齐，窗口待定")
+        data = self.get(f"issues/{self.a}")
+        self.assertNotIn("expected",data["progress"]["fields"])
+        self.assertEqual(data["order_no"],"AL-1")
+        self.move("reported",note="窗口内已验证并当面上报")
+        self.move("closed",evidence="客户邮件已验收")
+        self.assertEqual(self.get(f"issues/{self.a}/transition")["allowed"],[])
+
     def test_number_lists_blank_choices_and_export_match_the_grid(self):
         """核查同号后缀、空选、空值与导出。 / Exercise exact lists, blank selections and printed results."""
         def numbers(params):

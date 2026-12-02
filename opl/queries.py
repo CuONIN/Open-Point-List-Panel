@@ -11,7 +11,7 @@ from .lines import EOL
 from .people import CUSTOMER_NAMES, customer_author, internal_owner
 from .stations import short_agv_machine, station_label
 from .store import decode, iso_day, need_issue, number_map, today, week_bounds, week_of
-from .workflow import ARCHIVE, STATES, allowed, issue_owner, state_label
+from .workflow import ARCHIVE, FOLLOWABLE, STATES, allowed, current_context, issue_owner, state_label
 
 
 EOL_REPORT_MAX_NUMBER = 1350
@@ -25,6 +25,18 @@ def event_view(row):
     e=dict(row)
     e["payload"]=decode(e["payload"],{})
     return e
+
+
+def latest_feedback(conn, cutoff, only=None):
+    """统一读取现场反馈和原状态跟进，供清单和打印使用。 / Share the latest dated field note between the grid and printouts."""
+    predicate = " AND issue_id=?" if only else ""
+    params = (cutoff, only) if only else (cutoff,)
+    notes = ("SELECT issue_id,day,note,source,recorded,id FROM feedback WHERE note<>'' AND day<=?" + predicate +
+             " UNION ALL SELECT issue_id,day,json_extract(payload,'$.note'),'state_progress',recorded,id FROM audit "
+             "WHERE kind='state_progress' AND day<=?" + predicate)
+    sql = f"""SELECT * FROM (SELECT *,ROW_NUMBER() OVER
+              (PARTITION BY issue_id ORDER BY day DESC,recorded DESC,id DESC,source) AS pos FROM ({notes})) WHERE pos=1"""
+    return {r["issue_id"]:r for r in conn.execute(sql, params + params)}
 
 
 def rows_at(conn, cutoff=None, only=None, *, source=False, activity=True):
@@ -42,14 +54,11 @@ def rows_at(conn, cutoff=None, only=None, *, source=False, activity=True):
     plans={}
     for r in conn.execute("SELECT * FROM plans WHERE day<=?"+predicate+" ORDER BY day,id",params):
         plans[r["issue_id"]]=r
-    responses={}
-    if activity:
-        for r in conn.execute("SELECT issue_id,day,note FROM feedback WHERE day<=?"+predicate+" ORDER BY day,id",params):
-            responses[r["issue_id"]]=r
+    responses=latest_feedback(conn, cutoff, only) if activity else {}
     undo=defaultdict(list)
     if historical:
         for r in conn.execute("SELECT * FROM audit WHERE day>?"+predicate+" ORDER BY day DESC,id DESC",params):
-            if r["kind"] in ("customer_diff","profile","supplement","owner_change","outdated_translation","translation"):
+            if r["kind"] in ("customer_diff","profile","supplement","owner_change","order_change","outdated_translation","translation"):
                 undo[r["issue_id"]].append((r["kind"],decode(r["payload"])))
     action_heads={}
     if activity and not historical:
@@ -71,6 +80,8 @@ def rows_at(conn, cutoff=None, only=None, *, source=False, activity=True):
                     customer[k]=change["old"]
             elif kind=="profile":
                 local=payload["old"]
+            elif kind=="order_change":
+                local["order_no"]=payload["old"]
             elif kind=="supplement":
                 for k in payload["added"]:
                     local.pop(k,None)
@@ -500,6 +511,8 @@ def detail(conn,uid,line=EOL):
         raise LookupError("问题尚未在当前日期生效。")
     item=rows[0]
     item["allowed"]=allowed(issue["state"])
+    if issue["state"] in FOLLOWABLE:
+        item["progress"] = current_context(conn, uid)
     item["events"]=[event_view(r) for r in conn.execute("SELECT * FROM events WHERE issue_id=? ORDER BY day DESC,id DESC",(uid,))]
     item["actions"]=[dict(r) for r in conn.execute("""SELECT id,original,zh,en,day AS date,date_raw,author,manual
                     FROM actions WHERE active=1 AND issue_id=? ORDER BY position,id""",(uid,))]

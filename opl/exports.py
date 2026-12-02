@@ -2,7 +2,7 @@
 
 # SQLite window functions select a single latest action per issue. / SQLite 窗口函数为每个问题选取最近行动。
 from .excel import split_actions
-from .queries import BLANK, NO_SELECTION, MULTI_FIELDS, filtered_issues, scope_for, selected
+from .queries import BLANK, NO_SELECTION, MULTI_FIELDS, filtered_issues, latest_feedback, scope_for, selected
 from .stations import station_label
 from .store import today
 from .workflow import STATES
@@ -71,11 +71,9 @@ def print_data(conn, params):
     rows, cutoff = filtered_issues(conn, params, source=True)
     actions = latest_customer_actions(conn, rows, cutoff)
     # 同日反馈按录入先后排序。 / For the same business day, the last entry wins.
-    feedback = {r["issue_id"]:r for r in conn.execute("""
-        SELECT * FROM (SELECT issue_id,day,note,source,ROW_NUMBER() OVER
-        (PARTITION BY issue_id ORDER BY day DESC,id DESC) AS pos FROM feedback WHERE day<=?) WHERE pos=1""",(cutoff,))}
+    feedback = latest_feedback(conn, cutoff)
     meetings = {r["issue_id"]:r for r in conn.execute("""
-        SELECT * FROM (SELECT issue_id,day,note,'meeting' AS source,ROW_NUMBER() OVER
+        SELECT * FROM (SELECT issue_id,day,note,recorded,'meeting' AS source,ROW_NUMBER() OVER
         (PARTITION BY issue_id ORDER BY day DESC,id DESC) AS pos FROM events
         WHERE kind='meeting' AND day<=? AND note<>'') WHERE pos=1""",(cutoff,))}
     for row in rows:
@@ -91,7 +89,7 @@ def print_data(conn, params):
                 recent_field_note = stamp + "　" + (action["zh"] or original)
         notes = [entry for entry in (feedback.get(row["id"]),meetings.get(row["id"])) if entry and entry["note"]]
         if notes:
-            recent = max(notes, key=lambda e:e["day"])
+            recent = max(notes, key=lambda e:(e["day"],e["recorded"]))
             if not action or recent["day"] >= (action["date"] or ""):
                 origin = "豪森表备注" if recent["source"].startswith("haosen") else "现场"
                 recent_field_note = recent["day"] + " " + origin + "　" + recent["note"]
