@@ -365,10 +365,16 @@ def _action_blocks(text):
     return blocks
 
 
+def action_date_order(rows):
+    """只用四位年份的同格式标题推断月日。 / Infer order from like-formatted four-digit-year headings only."""
+    return _date_order(match["date"] for row in rows for line in (row.get("action") or "").splitlines()
+                       if (match := _DATE_PREFIX.match(line)) and re.search(r"/\d{4}$", match["date"]))
+
+
 def split_actions(text, *, slash_order=None):
     """拆分行动，日期不明确时保留原始日期并留空标准日期。 / Return distinct action updates; unresolvable dates retain date_raw and a blank date."""
     blocks = _action_blocks(text)
-    order = slash_order or _date_order(block["date_raw"] for block in blocks)
+    order = _date_order(block["date_raw"] for block in blocks)
     updates = []
     for block in blocks:
         original, zh = bilingual("\n".join(block["body"]))
@@ -376,7 +382,7 @@ def split_actions(text, *, slash_order=None):
             "original": original,
             "zh": zh,
             "date_raw": block["date_raw"],
-            "date": _parse_date(block["date_raw"], order),
+            "date": _parse_date(block["date_raw"], order or (slash_order if re.search(r"/\d{4}$", block["date_raw"]) else None)),
             "author": block["author"],
             "raw": "\n".join(block["lines"]).strip(),
         })

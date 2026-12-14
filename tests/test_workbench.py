@@ -192,6 +192,64 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(event["from_state"],"reported")
         self.assertEqual(event["payload"]["comparison_date"],"2025-01-11")
 
+    def test_reported_return_without_new_action_and_unreported_first_assignment(self):
+        """转回看本轮上报，首次接手不误判。 / Distinguish a returned report from first assignment."""
+        self.move("ready", note="完成")
+        self.move("reported", day="2025-01-07", contact="已提交")
+        self.rows[0][9] = "ZF"
+        self.import_version("2025-01-08", self.rows)
+        self.rows[0][9] = self.rows[2][9] = "HAOSEN"
+        summary = self.import_version("2025-01-09", self.rows)["summary"]
+        self.assertEqual((summary["reopened"], summary["rework"]), (2, 1))
+        event = self.get(f"issues/{self.a}")["events"][0]
+        self.assertEqual((event["kind"], event["to_state"]), ("returned", "rework"))
+        self.assertIn("handoff_event", event["payload"])
+        self.assertEqual(self.conn.execute("SELECT state FROM issues WHERE base='16'").fetchone()[0], "triage")
+        self.rows[0][9] = "ZF"
+        self.import_version("2025-01-10", self.rows)
+        self.rows[0][9] = "HAOSEN"
+        self.assertEqual(self.import_version("2025-01-11", self.rows)["summary"]["rework"], 0)
+
+    def test_customer_report_belongs_to_this_handoff_only(self):
+        """现场尚未点上报时，识别客户本轮的明确记录。 / Match an explicit customer report only in its own cycle."""
+        self.rows[0][9] = "ZF"
+        self.rows[0][8] = "07.01.2025 Haosen report done, ready to test"
+        self.import_version("2025-01-08", self.rows)
+        self.rows[0][9] = "HAOSEN"
+        self.import_version("2025-01-09", self.rows)
+        event = self.get(f"issues/{self.a}")["events"][0]
+        self.assertEqual((event["to_state"], event["payload"]["report_date"]), ("rework", "2025-01-07"))
+        self.rows[0][9] = "ZF"
+        self.import_version("2025-01-10", self.rows)
+        self.rows[0][9] = "HAOSEN"
+        self.assertEqual(self.import_version("2025-01-11", self.rows)["summary"]["rework"], 0)
+
+    def test_return_feedback_uses_release_dates_and_respects_closure(self):
+        """复现十二月转责及混合年份。 / Exercise December handbacks and mixed year formats."""
+        self.rows[0][8] = "11/27/2025: Reported.\n20/01/25: Older."
+        self.rows[0][9] = self.rows[1][9] = "ZF"
+        self.rows[2][8] = "12/2/2025: Reported."
+        self.import_version("2025-12-09", self.rows)
+        for row in self.rows[:3]:
+            row[9] = "HAOSEN / ZF"
+            row[8] = "12/10/2025: Checked NOK.\n" + row[8]
+        self.rows[1][-1] = "erledigt"
+        path = self.root / "ZF-2025-12-11.xlsx"
+        workbook(path, self.rows)
+        with path.open("rb") as stream:
+            preview = self.client.post("/api/imports/preview", data={"files":(stream,path.name)}).json["items"][0]
+        summary = preview["summary"]
+        self.assertEqual((summary["reopened"], summary["rework"], summary["closed"]), (2, 2, 1))
+        self.assertEqual(self.get(f"issues/{self.a}")["state"], "zf_only")
+        self.assertEqual(self.client.post("/api/imports/commit", json={"token":preview["token"]}).json["summary"], summary)
+        self.assertEqual(self.get(f"issues/{self.b}")["state"], "closed")
+        uid = self.conn.execute("SELECT id FROM issues WHERE base='16'").fetchone()[0]
+        for item, cutoff in ((self.a, "2025-11-27"), (uid, "2025-12-02")):
+            event = self.get(f"issues/{item}")["events"][0]
+            self.assertEqual((event["kind"], event["to_state"]), ("returned", "rework"))
+            self.assertEqual((event["payload"]["action_date"], event["payload"]["comparison_date"]),
+                             ("2025-12-10", cutoff))
+
     def test_edited_or_ambiguous_action_does_not_trigger_rework(self):
         self.move("working",executor="甲",note="现场复核")
         self.rows[0][8]="02.01.2025 JF: Recheck.\n02.01.2025 JF: Corrected spelling.\n03/04/2025: Ambiguous date."
@@ -429,7 +487,8 @@ class WorkbenchTests(unittest.TestCase):
         older = self.import_version("2025-01-07",self.rows[:1])
         self.assertTrue(older["historical"])
         detail = self.get(f"issues/{self.a}")
-        self.assertEqual(detail["state"],"triage")
+        self.assertEqual(detail["state"],"rework")
+        self.assertEqual(detail["events"][0]["payload"]["action_date"],"2025-01-16")
         self.assertEqual(len(detail["actions"]),3)
         self.assertEqual(self.get("issues?mode=asof&as_of=2025-01-14&state=closed&scope=all")["total"],2)
         _,old = print_data(self.conn,{"mode":"asof","as_of":"2025-01-08","q":"1405a"})

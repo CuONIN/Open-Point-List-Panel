@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from unicodedata import normalize
 
-from .excel import StationMap, bilingual, classify_responsible, priority_band, read_book, split_actions
+from .excel import StationMap, action_date_order, bilingual, classify_responsible, priority_band, read_book, split_actions
 from .lines import EOL, STATOR
 from .stator import StatorStations
 from .people import CUSTOMER_NAMES, customer_author, internal_owner
@@ -167,28 +167,69 @@ def statistics():
                 review=0,unchanged=0,translation=0)
 
 
-def customer_decision(row, old, issue, version, previous_version):
-    """比较客户原始快照，为状态变更保留行动依据。 / Compare customer snapshots and retain the action supporting rework."""
-    target = customer_transition(row, old, issue, version)
-    if (target != issue["state"] or target not in ("working", "ready", "reported")
-            or norm(row["status"]) not in ("offen", "in arbeit") or row["resp_class"] not in ("haosen", "joint")
-            or row["action"] == old["action"]):
-        return target, None
-
-    previous = split_actions(old["action"])
+def new_customer_action(row, old, previous_version, order):
+    """只认上版之后新增的行动正文。 / Ignore repeated text and backdated action entries."""
+    if row["action"] == old["action"]:
+        return None
+    previous = split_actions(old["action"], slash_order=order)
     known_text = {norm(entry["original"] or entry["zh"]) for entry in previous}
     previous_day = max((entry["date"] for entry in previous
                         if entry["date"] and (entry["original"] or entry["zh"])), default="")
     cutoff = previous_day or previous_version
     # 日期属于段首，正文里提到的计划日期不会变成更新日。 / Only a dated action heading establishes an update.
-    candidates = (entry for entry in split_actions(row["action"])
+    candidates = (entry for entry in split_actions(row["action"], slash_order=order)
                   if entry["date"] > cutoff and (entry["original"] or entry["zh"])
                   and norm(entry["original"] or entry["zh"]) not in known_text)
     latest = max(candidates, key=lambda entry: entry["date"], default=None)
     if latest is None:
+        return None
+    return {"action_date": latest["date"], "action_text": latest["original"] or latest["zh"],
+            "comparison_date": cutoff, "basis": "上版最新行动日期" if previous_day else "上版清单日期"}
+
+
+def handoff_report(conn, issue_id, old, order):
+    """只认最近一次转交的上报凭据。 / Never reuse a report from an earlier responsibility cycle."""
+    handoff = conn.execute("SELECT id,from_state,batch_id FROM events WHERE issue_id=? AND to_state='zf_only' "
+                           "ORDER BY id DESC LIMIT 1", (issue_id,)).fetchone()
+    if not handoff:
+        return None
+    if handoff["from_state"] == "reported":
+        return {"basis": "转纯 ZF 前已上报", "handoff_event": handoff["id"]}
+
+    # 现场可能未点上报，但客户在本轮转交时已写明完成待查。 / The customer may acknowledge delivery before a local update.
+    latest = max(split_actions(old["action"], slash_order=order), key=lambda a: a["date"], default=None)
+    if not latest or not latest["date"] or not re.match(
+            r"(?i)^haosen\s+report(?:ed|s)?\s+(?:done|finished|completed)\b[.,\s]+"
+            r"(?:change status\s+)?ready to (?:check|test)\b", latest["original"]):
+        return None
+    changes = conn.execute("SELECT payload FROM audit WHERE issue_id=? AND kind='customer_diff' "
+                           "AND json_extract(payload,'$.batch')>=? ORDER BY id", (issue_id, handoff["batch_id"]))
+    for change in changes:
+        action = decode(change["payload"])["changes"].get("action")
+        if action and latest["raw"] in action["new"] and latest["raw"] not in (action["old"] or ""):
+            return {"basis": "本轮客户行动已确认豪森上报完成", "handoff_event": handoff["id"],
+                    "report_date": latest["date"], "report_text": latest["original"]}
+    return None
+
+
+def customer_decision(conn, row, old, issue, info):
+    """转回时检查本轮上报与客户行动，关闭仍优先。 / Check this handoff and new feedback only after closure rules."""
+    target = customer_transition(row, old, issue, info["version"])
+    returned = issue["state"] == "zf_only" and target == "triage"
+    if ((not returned and target not in ("working", "ready", "reported"))
+            or norm(row["status"]) not in ("offen", "in arbeit") or row["resp_class"] not in ("haosen", "joint")):
         return target, None
-    return "rework", {"action_date": latest["date"], "action_text": latest["original"] or latest["zh"],
-                      "comparison_date": cutoff, "basis": "上版最新行动日期" if previous_day else "上版清单日期"}
+    order = info.get("action_order")
+    evidence = new_customer_action(row, old, info["previous_version"], order)
+    if returned and not evidence:
+        evidence = handoff_report(conn, issue["id"], old, order)
+    return ("rework", evidence) if evidence else (target, None)
+
+
+def rework_note(evidence, returned):
+    """预览与历史共用判定说明。 / Use the same explanation in preview and history."""
+    why = f"客户新增 {evidence['action_date']} 的行动" if evidence.get("action_date") else evidence["basis"]
+    return ("责任转回我方，" if returned else "") + why + "，自动转入需返工。"
 
 
 def read_import_source(root, path, filename, version, revision_no, line):
@@ -227,6 +268,8 @@ def match_import(conn, line, info, rows, stations):
         return {**info,"duplicate":True,"version":previous["version"],"summary":{**statistics(),"rows":len(rows)}},[],[]
     last = conn.execute("SELECT version,revision_no FROM batches WHERE kind='zf' AND applied=1 ORDER BY version DESC,revision_no DESC LIMIT 1").fetchone()
     info["previous_version"] = last["version"] if last else ""
+    if kind == "zf":
+        info["action_order"] = action_date_order(rows)
     historical = bool(kind=="zf" and last and (version,revision_no)<tuple(last))
     if kind=="zf" and conn.execute("SELECT 1 FROM batches WHERE kind='zf' AND version=? AND revision_no=?",(version,revision_no)).fetchone():
         raise ValueError("同日修订号已经存在，请为不同内容选择新的修订号。")
@@ -285,14 +328,15 @@ def match_import(conn, line, info, rows, stations):
                 summary["changed" if fields else "unchanged"]+=1
                 issue = need_issue(conn, uid)
                 before = issue["state"]
-                after, evidence = customer_decision(row, old, issue, version, info["previous_version"])
+                after, evidence = customer_decision(conn, row, old, issue, info)
                 item["decision"] = (after, evidence)
                 if after != before:
                     if after=="closed": summary["closed"]+=1
                     elif after=="zf_only": summary["transferred"]+=1
                     elif after=="rework":
                         summary["rework"]+=1
-                        item["reason"] += f"；客户行动更新于 {evidence['action_date']}，转需返工"
+                        summary["reopened"] += int(before == "zf_only")
+                        item["reason"] += "；" + rework_note(evidence, before == "zf_only")
                     elif before in ARCHIVE: summary["reopened"]+=1
     missing = []
     if kind=="zf" and not baseline and not historical:
@@ -383,10 +427,10 @@ def apply_customer(conn, root, batch, src, info, uid=None, customer=None, line=E
         conn.execute("UPDATE issues SET base=?,customer=?,local=?,last_batch=?,revision=revision+1 WHERE id=?",
                      (base,dump(row),dump(local),batch,uid))
     before = existing["state"]
-    after, evidence = decision or customer_decision(row, old, existing, day, info["previous_version"])
-    if evidence:
+    after, evidence = decision or customer_decision(conn, row, old, existing, info)
+    if evidence and before != "zf_only":
         append_event(conn,uid,before,after,max(existing["state_day"],day),"客户版本",
-                     f"客户新增 {evidence['action_date']} 的行动，自动转入需返工。","customer_rework",
+                     rework_note(evidence, False),"customer_rework",
                      {"version":day, **evidence},batch)
         return uid
     if after!=before:
@@ -398,10 +442,10 @@ def apply_customer(conn, root, batch, src, info, uid=None, customer=None, line=E
         prior_version = conn.execute("SELECT version FROM batches WHERE id=?",(existing["last_batch"],)).fetchone()
         reliable = reliable and source_day >= prior_version["version"]
         effective = max(existing["state_day"], source_day if reliable else day)
-        append_event(conn,uid,before,after,effective,"客户版本",
-                     {"customer_closed":"客户表已关闭","transferred":"责任转为纯 ZF","reopened":"客户重新开放",
-                      "returned":"责任转回我方"}[kind],kind,
-                     {"version":day,"observed":not bool(reliable),"source_date":source_day},batch)
+        note = {"customer_closed":"客户表已关闭","transferred":"责任转为纯 ZF","reopened":"客户重新开放",
+                "returned":"责任转回我方"}[kind]
+        append_event(conn,uid,before,after,effective,"客户版本",rework_note(evidence, True) if evidence else note,kind,
+                     {"version":day,"observed":not bool(reliable),"source_date":source_day,**(evidence or {})},batch)
     return uid
 
 
@@ -632,6 +676,8 @@ def resolve_review(conn,root,rid,data,line=EOL):
                 previous = conn.execute("SELECT version FROM batches WHERE kind='zf' AND applied=1 AND id<? "
                                         "ORDER BY version DESC,revision_no DESC LIMIT 1",(r["batch_id"],)).fetchone()
                 info["previous_version"] = previous["version"] if previous else ""
+                sources = conn.execute("SELECT fields FROM source_rows WHERE batch_id=?", (r["batch_id"],))
+                info["action_order"] = action_date_order(decode(s["fields"]) for s in sources)
                 uid = apply_customer(conn,root,r["batch_id"],src,info,uid,line=line)
             elif not uid:
                 raise ValueError("历史客户行请绑定已有问题，新增请在生效版处理。")
