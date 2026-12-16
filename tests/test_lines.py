@@ -171,6 +171,23 @@ class MultiLineTests(unittest.TestCase):
         self.assertEqual(self.get("issues/2")["feedback"],[])
         self.assertTrue(any(r["data"].get("action_issue")==1 for r in self.get("imports")["reviews"]))
 
+    def test_stator_report_waits_until_rejection_or_reopening(self):
+        """定子线同样按客户核查结果分流。 / Stator uses the same acknowledgement and reopen rules."""
+        issue = self.get("issues/1")
+        res = self.client.post(self.base+"issues/1/transition",json={
+            "to":"reported","day":"2025-11-04","note":"已上报","revision":issue["revision"]})
+        self.assertEqual(res.status_code,200)
+        for day, status, action, state in (
+                (5, "in Arbeit", "05.11.2025: ZF will check next week.", "reported"),
+                (6, "in Arbeit", "06.11.2025: Nicht in Ordnung. Bitte nachbessern.", "rework"),
+                (7, "erledigt", "06.11.2025: Nicht in Ordnung. Bitte nachbessern.", "closed"),
+                (8, "offen", "06.11.2025: Nicht in Ordnung. Bitte nachbessern.", "rework")):
+            self.rows[0][7],self.rows[0][10] = action,status
+            stator_book(self.customer,self.rows)
+            importer.import_book(self.db,self.root,self.customer,version=f"2025-11-{day:02}",line=STATOR)
+            self.assertEqual(self.get("issues/1")["state"],state)
+        self.assertEqual(self.get("issues/1")["events"][0]["kind"],"reopened")
+
     def test_only_stator_customer_action_can_trigger_rework(self):
         """豪森反馈留在现场时间线，客户行动才触发返工。 / Only the customer release can trigger rework."""
         issue = self.get("issues/1")

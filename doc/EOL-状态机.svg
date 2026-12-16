@@ -44,7 +44,7 @@
 <text x="736" y="277" class="backtext" text-anchor="middle">确认重新开工</text>
 <text x="55" y="266" class="body" >计划中、整改中均可直接上报。</text>
 <text x="55" y="297" class="note" >已列入计划和整改中均可原地更新预计解决周。</text>
-<text x="55" y="332" class="note">整改中、完成待上报或已上报待核查 → 客户新增较晚的行动且仍由我方跟踪 → 需返工。</text>
+<text x="55" y="332" class="note">整改中、完成待上报看新增行动。已上报待核查还需明确退回依据，仅待检查时保持原状态。</text>
 <rect x="25" y="372" width="1270" height="288" rx="16" fill="#ffffff" stroke="#d5dfe2" stroke-width="1.5"/>
 <text x="50" y="408" class="head" >澄清、等待与谈判</text>
 <text x="337" y="405" class="note" >澄清事项、资源约期和谈判结论分别记录。</text>
@@ -83,7 +83,7 @@
 <text x="59" y="873" class="body" >客户重开或责任转回，我方承担责任</text>
 <path d="M 433 867 H 495" class="link" marker-end="url(#flow)"/>
 <rect x="505" y="848" width="222" height="39" rx="8" fill="#eff5f5" stroke="#b8cccd" stroke-width="1.5"/>
-<text x="616" y="873" class="cardhead" text-anchor="middle">待梳理</text>
-<text x="763" y="873" class="note" >写入重开或转回事件，沿用问题和历史。</text>
+<text x="616" y="873" class="cardhead" text-anchor="middle">需返工</text>
+<text x="763" y="873" class="note" >首次接手纯 ZF 项，无新行动且无上报依据时待梳理。</text>
 <text x="55" y="936" class="note" >沿用旧开放值的客户表保留现场关闭；客户明确重开时恢复跟踪。</text>
 </svg>

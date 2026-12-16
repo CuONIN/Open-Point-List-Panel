@@ -245,11 +245,65 @@ class WorkbenchTests(unittest.TestCase):
         self.rows[0][8]="08.01.2025: Archived finding"
         self.assertTrue(self.import_version("2025-01-08",self.rows)["historical"])
         self.assertEqual(self.get(f"issues/{self.a}")["state"],"reported")
-        self.rows[0][8]="12.01.2025: Inspect the terminal"
+        self.rows[0][8]="12.01.2025: Checked NOK. Please replace the terminal."
         self.assertEqual(self.import_version("2025-01-13",self.rows)["summary"]["rework"],1)
         event=self.get(f"issues/{self.a}")["events"][0]
         self.assertEqual(event["from_state"],"reported")
         self.assertEqual(event["payload"]["comparison_date"],"2025-01-11")
+
+    def test_reported_waits_for_actual_rejection(self):
+        """无新增、上报回执、待检查、补照片均保持原上报日期。 / Keep the report date while the customer checks."""
+        self.move("reported", day="2025-01-06", note="已交付")
+        before = self.get(f"issues/{self.a}")["events"]
+        row = self.rows[0]
+        row[-1] = "in Arbeit"
+        for day, text in enumerate((
+            "", "05.01.2025: Checked NOK.",
+            "08.01.2025: Haosen prepare list, will send email to ZF with link",
+            "09.01.2025: Haosen reported done, need to check by ZF",
+            "10.01.2025: Haosen reported done, Fan will send a mail with pictures",
+            "11.01.2025: Check not done yet. No rework required.",
+            "12.01.2025: ZF will check next week.",
+        ), 7):
+            if text:
+                row[8] = text + "\n" + row[8]
+            summary = self.import_version(f"2025-01-{day:02}", self.rows)["summary"]
+            self.assertEqual(summary["rework"], 0, text)
+            self.assertEqual(self.get(f"issues/{self.a}")["events"], before)
+        row[8] = ("14.01.2025: Haosen reported done, need to check by ZF\n"
+                  "14.01.2025: Checked NOK. Still missing in drawings.\n" + row[8])
+        self.assertEqual(self.import_version("2025-01-15",self.rows)["summary"]["rework"],1)
+        event = self.get(f"issues/{self.a}")["events"][0]
+        self.assertEqual((event["kind"],event["to_state"]),("customer_rework","rework"))
+        self.assertIn("Checked NOK",event["payload"]["action_text"])
+
+    def test_reported_ignores_carried_text_and_newer_acknowledgement(self):
+        def compare(before, after):
+            return importer.new_customer_action({"action":after},{"action":before},"2025-01-03",None,
+                                                reported_on="2025-01-05")
+        self.assertIsNone(compare("Checked NOK", "06.01.2025: ZF will check.\nChecked NOK"))
+        self.assertIsNone(compare("01.01.2025: Checked NOK", "06.01.2025: Checked NOK."))
+        self.assertIsNone(compare("", "06.01.2025: Checked NOK\n07.01.2025: Waiting for ZF"))
+        self.assertIsNone(compare("", "06.01.2025: 检查尚未完成"))
+        self.assertIsNotNone(compare("", "06.01.2025: 核查未通过，需要整改"))
+
+    def test_reopened_customer_issue_counts_as_rework_even_without_action(self):
+        """重开和返工是同一事件的两个维度。 / Reopening and rework describe one transition."""
+        row = self.rows[3]
+        row[-1] = "offen"
+        path = self.root / "ZF-2025-01-06.xlsx"
+        workbook(path, self.rows)
+        with path.open("rb") as stream:
+            preview = self.client.post("/api/imports/preview", data={"files":(stream,path.name)}).json["items"][0]
+        self.assertEqual((preview["summary"]["reopened"],preview["summary"]["rework"]),(1,1))
+        commit = self.client.post("/api/imports/commit", json={"token":preview["token"]}).json
+        self.assertEqual(commit["summary"],preview["summary"])
+        ev = self.get("overview?week=2025-W02")
+        self.assertEqual((ev["counts"]["rework"],ev["totals"]["reopened"],ev["totals"]["returned"]),(1,1,0))
+        self.assertEqual(ev["events"][0]["kind"],"reopened")
+        self.assertEqual(ev["balance"]["balance_return"],1)
+        row[6] = "High"
+        self.assertEqual(self.import_version("2025-01-07",self.rows)["summary"]["rework"],0)
 
     def test_reported_return_without_new_action_and_unreported_first_assignment(self):
         """转回看本轮上报，首次接手不误判。 / Distinguish a returned report from first assignment."""
@@ -265,9 +319,10 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("handoff_event", event["payload"])
         self.assertEqual(self.conn.execute("SELECT state FROM issues WHERE base='16'").fetchone()[0], "triage")
         self.rows[0][9] = "ZF"
+        self.rows[0][6] = "Medium"  # Use a distinct release digest. / 确保第二轮清单不会被识别为重复文件。
         self.import_version("2025-01-10", self.rows)
         self.rows[0][9] = "HAOSEN"
-        self.assertEqual(self.import_version("2025-01-11", self.rows)["summary"]["rework"], 0)
+        self.assertEqual(self.import_version("2025-01-11", self.rows)["summary"]["rework"], 1)
 
     def test_customer_report_belongs_to_this_handoff_only(self):
         """现场尚未点上报时，识别客户本轮的明确记录。 / Match an explicit customer report only in its own cycle."""
@@ -279,9 +334,11 @@ class WorkbenchTests(unittest.TestCase):
         event = self.get(f"issues/{self.a}")["events"][0]
         self.assertEqual((event["to_state"], event["payload"]["report_date"]), ("rework", "2025-01-07"))
         self.rows[0][9] = "ZF"
+        self.rows[0][6] = "Medium"
         self.import_version("2025-01-10", self.rows)
         self.rows[0][9] = "HAOSEN"
-        self.assertEqual(self.import_version("2025-01-11", self.rows)["summary"]["rework"], 0)
+        self.assertEqual(self.import_version("2025-01-11", self.rows)["summary"]["rework"], 1)
+        self.assertNotIn("report_date", self.get(f"issues/{self.a}")["events"][0]["payload"])
 
     def test_return_feedback_uses_release_dates_and_respects_closure(self):
         """复现十二月转责及混合年份。 / Exercise December handbacks and mixed year formats."""
@@ -521,7 +578,7 @@ class WorkbenchTests(unittest.TestCase):
         self.rows[0][-1] = "offen"
         self.rows[0][8] = "Customer reopened: please repeat the test."
         self.assertEqual(self.import_version("2025-01-11",self.rows)["summary"]["reopened"],1)
-        self.assertEqual(self.get(f"issues/{self.a}")["state"],"triage")
+        self.assertEqual(self.get(f"issues/{self.a}")["state"],"rework")
         self.assertEqual(self.get("overview?week=2025-W02")["totals"]["closed"],1)
         pure = self.get("issues?state=zf_only")["items"][0]
         self.assertEqual(self.get(f"issues/{pure['id']}/transition")["allowed"],["closed"])
