@@ -9,6 +9,8 @@ const advanced=[
 const modes=[["current","当前状态"],["occurred","期间进入过"],["latest","最近一次变化"],["asof","截至所选日"],
   ["carried","周前已在此状态"],["planned","本周实施计划"],["unreported","本周计划尚未上报"]];
 const scopes=[["ours","我方未结"],["customer","客户未结"],["all","全部客户记录"]];
+const weekModes=()=>[...modes,...Object.entries(context.config.balance_modes || {})];
+const allRecordsMode=mode=>mode==="occurred" || Boolean(context.config.balance_modes?.[mode]);
 const labels=Object.fromEntries([...advanced,["station","工位"],["q","关键词"],["area","区域"],["state","我方状态"],["priority","优先级"],["week","统计周"],["as_of","截止日"],["mode","周筛选口径"],["event_kind","事件类型"]]);
 let advancedOpen=false,exportOrientation="portrait",exportLayout="field";
 function numberSort(params){return params.sort==="number_asc"?"number_asc":"number_desc";}
@@ -32,7 +34,7 @@ function explicitValues(key,value){
 function scopeOf(p){
   if(scopes.some(([k])=>k===p.scope))return p.scope;
   const pure=pureValues();
-  return p.mode==="occurred" || explicitValues("state",p.state).some(s=>stateArchive.has(s)) ||
+  return allRecordsMode(p.mode) || explicitValues("state",p.state).some(s=>stateArchive.has(s)) ||
     explicitValues("responsible",p.responsible).some(v=>pure.has(v)) || explicitValues("zf",p.zf).includes("pure")?"all":"ours";
 }
 function choices(key,value){
@@ -86,7 +88,7 @@ function filterChip(key,value,label,action="remove"){
 function chipsFor(key,raw,p){
   if(!labels[key])return "";
   if(!multiKeys.has(key)){
-    const label=key==="mode"?(modes.find(([v])=>v===raw)?.[1] || raw):raw;
+    const label=key==="mode"?(weekModes().find(([v])=>v===raw)?.[1] || raw):raw;
     return key==="mode" && raw==="current"?"":filterChip(key,raw,labels[key]+" · "+label);
   }
   const {all,selected,options}=selection(key,p);
@@ -105,7 +107,7 @@ function filters(p){
     '<div class="filters-row">'+(line.phased?multiField("area","区域",p):multiField("station","工位",p))+multiField("state","我方状态",p)+multiField("priority","优先级",p)+
     '<button type="button" class="btn" data-toggle-filters aria-expanded="'+hasAdvanced+'">'+icon("filter")+'更多筛选</button><button type="button" class="text-btn" data-reset-filters>'+icon("reset")+'恢复默认筛选</button><small class="muted">同类选项取任一，跨类同时匹配</small></div>'+
     '<div class="filters-grid" id="advanced-filters"'+(hasAdvanced?"":" hidden")+'>'+advanced.map(([k,l])=>multiField(k,l,p)).join("")+
-    '<label class="field">周筛选口径<select name="mode">'+options(modes,p.mode || "current")+'</select></label><label class="field">统计周<input type="week" name="week" value="'+esc(p.week || context.config.week)+'"></label><label class="field">截止日<input type="date" name="as_of" value="'+esc(p.as_of)+'"></label></div>'+
+    '<label class="field">周筛选口径<select name="mode">'+options(weekModes(),p.mode || "current")+'</select></label><label class="field">统计周<input type="week" name="week" value="'+esc(p.week || context.config.week)+'"></label><label class="field">截止日<input type="date" name="as_of" value="'+esc(p.as_of)+'"></label></div>'+
     (chips?'<div class="filter-chips">'+chips+'</div>':"")+'</form>';
 }
 function latestText(it){
@@ -201,7 +203,7 @@ function buildSelection(source, models, checked, mode, switchScope){
   const state=models.state, resp=models.responsible, pure=pureValues();
   const states=checked.state, owners=checked.responsible;
   const changed=key=>!equalSet(checked[key],models[key].selected);
-  if(switchScope || (!source.scope && mode==="occurred" && source.mode!=="occurred")){
+  if(switchScope || (allRecordsMode(mode) && mode!==source.mode && (!source.scope || mode!=="occurred"))){
     if(!switchScope)scope="all";
     for(const key of ["state","responsible"]){
       if(switchScope || (!source[key] && !changed(key)))checked[key]=preset(key,models[key].all,scope);

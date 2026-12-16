@@ -128,6 +128,15 @@ async function verifyOpenOverviewRefreshes(browser,origin) {
     assert.equal(await top.locator(".metric").filter({hasText:"完成待上报"}).locator(".big-number").innerText(),"0");
     assert.equal(await top.locator(".metric").filter({hasText:"已上报待核查"}).locator(".big-number").innerText(),"1");
     assert.equal(await page.locator('[aria-label="本周状态更新"] .metric').filter({hasText:"已上报待核查"}).locator(".big-number").innerText(),"1");
+    // 对账链接保留线体和周次。 / Verify that balance links stay on the selected line and week.
+    const balance=page.getByRole("region",{name:"我方未结对账"});
+    assert.equal(await balance.locator(".balance-value b").first().innerText(),"1");
+    await balance.getByRole("link").filter({hasText:"实际消减"}).click();
+    await page.waitForURL(/lines\/pal_stator\/.*mode=balance_out/);
+    await page.locator("#issue-filters").waitFor();
+    assert.equal(await page.locator("select[name=mode]").inputValue(),"balance_out");
+    assert.equal(await page.locator("input[name=week]").inputValue(),"2025-W02");
+    assert.equal(await page.locator("h2 .tag.num").innerText(),"0");
   } finally { await page.close(); }
 }
 

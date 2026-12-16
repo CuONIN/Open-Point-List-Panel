@@ -81,6 +81,8 @@ class MatchIndex:
         self.by_sig, self.by_meta = defaultdict(set),defaultdict(set)
         self.by_num, self.by_text = defaultdict(set),defaultdict(set)
         self.customers = {}
+        self.customer_release = source == "zf"
+        self.batch_numbers = Counter(r["no"] for r in incoming)
         self.bindings = dict(conn.execute("SELECT identity,issue_id FROM bindings WHERE kind=?",(source,)))
         self.batch_sigs = Counter(signature(r) for r in incoming)
         self.batch_keys = Counter(binding_key(r) for r in incoming)
@@ -125,6 +127,15 @@ class MatchIndex:
         if len(anchors)==1 and all(sig[:3]) and self.batch_sigs[sig]==1 and sig[3]:
             uid = next(iter(anchors))
             previous = signature(self.customers[uid])[3]
+            # 客户另起一行补充描述时，同时要求单一编号、完整旧文和原行动连续。
+            # For an appended paragraph require a unique number, unchanged metadata and retained action history.
+            if (self.customer_release and len(number) == self.batch_numbers[row["no"]] == 1
+                    and len(previous) >= 24 and sig[3].startswith(previous + " ")):
+                prior_action = norm(self.customers[uid].get("action"))
+                original = bilingual(row["problem"])[0].strip().splitlines()
+                if (len(prior_action) >= 16 and prior_action in norm(row.get("action"))
+                        and any(norm(" ".join(original[:i])).strip('"“” ') == previous for i in range(1,len(original)))):
+                    return uid, [], "唯一编号及工位、日期、作者相符，原问题与行动均保留"
             if previous and SequenceMatcher(None,previous,sig[3],autojunk=False).ratio() >= 0.72:
                 return uid, [], "编号、工位、日期、作者及修订文本相符"
         candidates = sorted(number | text | meta | exact,

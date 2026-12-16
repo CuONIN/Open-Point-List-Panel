@@ -17,6 +17,14 @@ from .workflow import (ARCHIVE, FOLLOWABLE, SCHEDULABLE, STATES, allowed, curren
 
 EOL_REPORT_MAX_NUMBER = 1350
 
+# 对账清单与导出共用名称。 / The dashboard, worklist and print captions use the same groups.
+BALANCE_MODES = {
+    "balance_new": "本周新增且我方未结", "balance_return": "重开或转回后仍未结",
+    "balance_out": "我方实际消减", "balance_closed": "上周我方未结转客户关闭",
+    "balance_zf": "上周我方未结转纯 ZF", "balance_zf_closed": "上周纯 ZF 转客户关闭",
+    "balance_other_closed": "其他客户关闭", "balance_changed": "我方未结增减明细",
+}
+
 
 def owner_names(value):
     return [s.strip() for s in re.split(r"[/、,，;；\n]+",value or "") if s.strip()]
@@ -180,6 +188,32 @@ def our_open(row):
     return row["state"] not in ARCHIVE and row["resp_class"] != "zf"
 
 
+def weekly_balance(previous, rows, start, cutoff):
+    """按稳定问题 ID 比较两期未结集合，同周多次移交只影响一次余额。
+    Compare endpoint membership by stable ID, regardless of transfers or renumbering within the week.
+    """
+    before = {r["id"] for r in previous if our_open(r)}
+    after = {r["id"] for r in rows if our_open(r)}
+    known = {r["id"] for r in previous}
+    prior_zf = {r["id"] for r in previous if r["state"] != "closed" and not our_open(r)}
+    added, removed = after - before, before - after
+    # 关闭分解与上方可点击的「客户已关闭」共用期末状态。 / Reconcile the latest-closure tile, not raw event counts.
+    closed = {r["id"] for r in latest_changes(rows, start, cutoff) if r["state"] == "closed"}
+    return {
+        "balance_new": added - known, "balance_return": added & known,
+        "balance_out": removed, "balance_closed": closed & before,
+        "balance_zf": removed - closed, "balance_zf_closed": closed & prior_zf,
+        "balance_other_closed": closed - before - prior_zf, "balance_changed": added | removed,
+    }
+
+
+def opening_day(conn, start):
+    """无上周快照时不把建账存量算作新增。 / A baseline is not an influx of new issues."""
+    prior = (date.fromisoformat(start) - timedelta(days=1)).isoformat()
+    first = conn.execute("SELECT MIN(version) FROM batches WHERE applied=1 AND kind='zf'").fetchone()[0]
+    return first, prior if first and first <= prior and start <= today() else None
+
+
 def carried_issues(rows, start, cutoff):
     """找出上周末已在当前状态的未结项。 / Select open issues continuously in their current state since before Monday."""
     return [row for row in rows if row["state_day"] < start <= cutoff and our_open(row)]
@@ -235,7 +269,7 @@ def scope_for(params):
     archives = (set(selected(params, "state")).intersection(ARCHIVE)
                 or set(selected(params, "zf")).intersection({"pure", "any"})
                 or any(classify_responsible(v) == "zf" for v in selected(params, "responsible")))
-    return "all" if archives or params.get("mode") == "occurred" else "ours"
+    return "all" if archives or params.get("mode") == "occurred" or params.get("mode") in BALANCE_MODES else "ours"
 
 
 def add_related_numbers(conn, rows, numbers, cutoff):
@@ -288,8 +322,17 @@ def filtered_issues(conn, params, *, source=False):
     week, start, end, week_end = week_context(params)
     mode = params.get("mode") or "current"
     cutoff = week_end if mode != "current" or params.get("as_of") else today()
+    if mode in BALANCE_MODES:
+        cutoff = min(end, cutoff)
     rows = rows_at(conn, cutoff, source=source)
     numbers = {row["id"]: row["number"] for row in rows}
+    if mode in BALANCE_MODES:
+        # 先比较完整快照，再筛工位、负责人等。 / Apply user filters only after comparing both full snapshots.
+        _, prior = opening_day(conn, start)
+        if not prior or cutoff < start:
+            return [], cutoff
+        group = weekly_balance(rows_at(conn, prior, activity=False), rows, start, cutoff)[mode]
+        rows = [r for r in rows if r["id"] in group]
     states = selected(params, "state")
     scope = scope_for(params)
     if scope == "ours":
@@ -441,15 +484,14 @@ def weekly_data(conn, params, line, *, for_report=False, show_subsequent=False):
     rows=snapshot(cutoff)
     items={r["id"]:r for r in rows}
     active=[r for r in rows if our_open(r)]
-    prior=(date.fromisoformat(start)-timedelta(days=1)).isoformat()
-    first=conn.execute("SELECT MIN(version) FROM batches WHERE applied=1 AND kind='zf'").fetchone()[0]
-    prior_total=None
-    if first and first<=prior and start<=today():
-        if for_report:
-            prior_total = sum(our_open(r) for r in snapshot(prior))
-        else:
-            prior_total=conn.execute("""SELECT COUNT(*) FROM events WHERE id IN
-             (SELECT MAX(id) FROM events WHERE day<=? GROUP BY issue_id) AND to_state NOT IN ('closed','zf_only')""",(prior,)).fetchone()[0]
+    first, prior = opening_day(conn, start)
+    prior_total = balance = None
+    if prior and start <= cutoff:
+        previous = snapshot(prior) if for_report else rows_at(conn, prior, activity=False)
+        prior_total = sum(our_open(r) for r in previous)
+        if not for_report:
+            groups = weekly_balance(previous, rows, start, cutoff)
+            balance = dict(prior=prior, opening=prior_total, **{k:len(v) for k,v in groups.items()})
     current_events=[]
     per_state=defaultdict(set)
     per_reason=defaultdict(set)
@@ -468,7 +510,7 @@ def weekly_data(conn, params, line, *, for_report=False, show_subsequent=False):
     backlog = Counter(r["state"] for r in active)
     carried = Counter(r["state"] for r in carried_issues(active, start, cutoff))
     subsequent = subsequent_progress(conn, rows, cutoff) if show_subsequent else []
-    return dict(week=week,start=start,end=end,as_of=cutoff,backlog=backlog,carried=carried,subsequent=subsequent,
+    return dict(week=week,start=start,end=end,as_of=cutoff,backlog=backlog,carried=carried,subsequent=subsequent,balance=balance,
                 totals=dict(ours=len(active),customer=sum(r["state"]!="closed" for r in rows),
                             delta=None if prior_total is None else len(active)-prior_total,new=len(per_reason["new"]),
                             reopened=len(per_reason["reopened"]|per_reason["returned"]),

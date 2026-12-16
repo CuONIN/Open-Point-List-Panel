@@ -97,6 +97,65 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((before["working"], before["ready"], before["closed"], before["zf_only"]), (1,1,0,0))
         self.assertEqual({e["to_state"] for e in summary["events"]}, {"working","ready","closed","zf_only"})
 
+    def test_weekly_balance_links_compare_endpoints(self):
+        """覆盖同周移交后关闭、纯 ZF 关闭、重开与新增即关闭。 / Reconcile weekly flows including same-week churn."""
+        self.assertIsNone(self.get("overview?week=2025-W01")["balance"])
+        self.rows[0][9] = self.rows[1][9] = "ZF"
+        self.rows[2][-1] = "erledigt"
+        self.rows[3][-1] = "offen"
+        self.rows.extend([
+            [90,"2025-01-06","A","JF","","","","New open","","HAOSEN","","offen"],
+            [91,"2025-01-06","B","JF","","","","New closed","","HAOSEN","","offen"],
+        ])
+        self.import_version("2025-01-06", self.rows)
+        self.rows[0][-1] = self.rows[5][-1] = "erledigt"
+        self.import_version("2025-01-08", self.rows)
+        # 下周转回不能改变历史对账。 / A later return must not rewrite this week.
+        self.rows[1][9] = "HAOSEN"
+        self.import_version("2025-01-13", self.rows)
+        o = self.get("overview?week=2025-W02")
+        b = o["balance"]
+        self.assertEqual((b["opening"],o["totals"]["ours"],o["totals"]["delta"]),(2,2,0))
+        self.assertEqual((o["counts"]["closed"],o["totals"]["new"]),(3,2))
+        expected = {"balance_new":{"90"}, "balance_return":{"18"}, "balance_out":{"1405a","1405b"},
+                    "balance_closed":{"1405a"}, "balance_zf":{"1405b"}, "balance_zf_closed":{"16"},
+                    "balance_other_closed":{"91"}, "balance_changed":{"1405a","1405b","90","18"}}
+        self.assertEqual(set(expected),set(self.get("config")["balance_modes"]))
+        for mode, numbers in expected.items():
+            with self.subTest(mode=mode):
+                result = self.get("issues?week=2025-W02&mode="+mode)
+                self.assertEqual(b[mode],len(numbers))
+                self.assertEqual({i["number"] for i in result["items"]},numbers)
+                caption,rows = print_data(self.conn,dict(week="2025-W02",mode=mode))
+                self.assertEqual({r["number"] for r in rows},numbers)
+                self.assertNotIn("balance_",caption)
+        self.assertEqual(self.get("issues?week=2025-W02&mode=balance_out&state=closed")["total"],1)
+        self.assertEqual(self.get("issues?week=2025-W02&mode=balance_out&as_of=2025-01-07&state=closed")["total"],0)
+        self.assertEqual(self.get("overview?week=2025-W03")["balance"]["balance_return"],1)
+        self.assertEqual(self.get("issues?week=2025-W01&mode=balance_new")["total"],0)
+
+    def test_append_customer_description_retains_identity(self):
+        """保留原行动及完整段落才接受大幅追加。 / A long appendix needs the original paragraph and action."""
+        row = [92,"2025-01-06","Conveyor B","TB","","","","","","HAOSEN","","offen"]
+        self.rows.append(row)
+        row[7],row[8],row[9] = "Original station fault on the conveyor.", "Check the conveyor timer.", "HAOSEN"
+        self.import_version("2025-01-06",self.rows)
+        uid = self.conn.execute("SELECT id FROM issues WHERE base='92'").fetchone()[0]
+        row[7] += "\nAdditional software update problem during the verification of a new release on site."
+        row[8] = "07.01.2025: Update completed.\n"+row[8]
+        row[-1] = "erledigt"
+        self.import_version("2025-01-08", self.rows)
+        self.assertEqual(self.get(f"issues/{uid}")["state"],"closed")
+        self.assertEqual(self.get(f"issues/{uid}")["events"][0]["kind"],"customer_closed")
+
+    def test_append_customer_description_needs_evidence(self):
+        source = dict(no="1405",date="2025-01-01",station="Greasing Station",author="JF",
+                      problem="Verify T1 signal\nA different issue that needs to be checked independently.",
+                      action="Unrelated new work")
+        # 同号及短文本留待核对。 / Ambiguous numbers and short matches must still go to review.
+        index = importer.MatchIndex(self.conn,"zf",[source])
+        self.assertIsNone(index.match(source)[0])
+
     def test_import_removes_carried_items_and_keeps_week_end_history(self):
         """导入后重算往期存量，历史周继续显示最新去向。 / Reconcile carryovers and later progress after a customer import."""
         self.move("working",day="2025-01-03",note="开工")

@@ -101,7 +101,7 @@ def line_app(root, line):
         filters = queries.options(db(),line)
         pure_responsibles = [name for name in filters["responsible"] if classify_responsible(name) == "zf"]
         return jsonify(line=line.config(),states=workflow.STATES,filters=filters,pure_responsibles=pure_responsibles,today=today(),week=week_of(today()),
-                       translation_enabled=bool(os.environ.get("OPENAI_API_KEY")))
+                       balance_modes=queries.BALANCE_MODES,translation_enabled=bool(os.environ.get("OPENAI_API_KEY")))
 
     def overview_revision():
         # 现场编辑递增修订号，导入另有批次号。 / Issue edits advance revisions and imports add batch IDs.

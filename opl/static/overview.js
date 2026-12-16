@@ -43,6 +43,34 @@ function metricTiles(groups, counts, filters, carried) {
   }).join("");
 }
 
+// 期初与期末用各自快照。净变化是一笔差额，明细列出全部增减项。
+// Use dated balances. Net change is a difference, while its link lists both inflows and outflows.
+function balancePanel(data) {
+  const b=data.balance, t=data.totals;
+  if(!b)return "";
+  const query=mode=>({mode,scope:"all",week:data.week});
+  const value=(label,n,params,sign="",cls="")=>withIssues(params,
+    '<span>'+label+'</span><b>'+(n?sign:"")+count(n)+'</b>',"balance-value "+cls);
+  const detail=(mode,label)=>withIssues(query(mode),label+' '+count(b[mode]),"balance-link");
+  const delta=t.delta<0?"净减少":t.delta>0?"净增加":"净变化";
+  const closed=withIssues({...query("latest"),state:"closed"},"客户已关闭 "+count(data.counts.closed),"balance-link");
+  const closureParts=[detail("balance_closed","上周我方未结"),detail("balance_zf_closed","上周纯 ZF")];
+  if(b.balance_other_closed)closureParts.push(detail("balance_other_closed","其他关闭"));
+  return '<section class="card balance" aria-labelledby="balance-title">'+
+    '<div class="card-head"><div class="head-area">'+icon("production")+'<h2 id="balance-title">我方未结对账</h2></div>'+
+    withIssues(query("balance_changed"),"查看增减明细 · "+count(b.balance_changed)+" 条")+'</div>'+
+    '<div class="balance-grid">'+
+    value("上周末未结",b.opening,{mode:"asof",scope:"ours",as_of:b.prior})+
+    value("新增未结",b.balance_new,query("balance_new"),"+")+
+    value("重开／转回未结",b.balance_return,query("balance_return"),"+")+
+    value("实际消减",b.balance_out,query("balance_out"),"−","decrease")+
+    value("截至日未结",t.ours,{mode:"asof",scope:"ours",week:data.week,as_of:data.as_of},"","closing")+
+    '<div class="balance-value"><span>'+delta+'</span><b>'+count(Math.abs(t.delta))+'</b></div></div>'+
+    '<div class="balance-notes"><div>'+closed+' = '+closureParts.join(" ＋ ")+'</div>'+
+    '<div>实际消减 = '+detail("balance_closed","我方转关闭")+' ＋ '+detail("balance_zf","我方转纯 ZF")+'</div>'+
+    '<small>按上周末与截至日对比，同周多次变化只计一次。</small></div></section>';
+}
+
 function planItem(item) {
   const dates = [];
   if (item.working_since) {
@@ -98,7 +126,8 @@ export async function overview(params, signal) {
   if(t.delta!==null && t.delta!==undefined){const change=Number(t.delta);deltaLabel=change<0?"较上周净减少":change>0?"较上周净增加":"较上周净变化";deltaValue=count(Math.abs(change));}
   const tiles=[
     ["我方未结",count(t.ours),href("issues",asof)],["客户未结",count(t.customer),href("issues",{...asof,scope:"customer"})],
-    [deltaLabel,deltaValue],["本周新增",count(t.new)],["重开／转回",count(t.reopened)]
+    ...(!data.balance?[[deltaLabel,deltaValue]]:[]),
+    ["全部新增",count(t.new),href("issues",{...weekLink,mode:"occurred",event_kind:"new"})],["发生重开／转回",count(t.reopened)]
   ];
   const overall='<div class="overall-numbers">'+tiles.map(([label,value,url])=>{
     const inside='<span>'+esc(label)+'</span><b'+(value==="缺上周基线"?' class="no-data"':"")+'>'+esc(value)+'</b>';
@@ -107,7 +136,7 @@ export async function overview(params, signal) {
   const pending=[...clarificationStates,"working","ready"].map(k=>withIssues({...asof,state:k},esc(stateName(k))+" "+count(stocks[k]),"inline-count")).join("");
   return pageTitle("项目概览",(data.start || "")+" 至 "+(data.end || "")+" · "+weekLabel(w),weekTools(w))+
     '<div class="stack" data-overview-revision="'+esc(data.revision ?? "")+'"><section class="card" aria-labelledby="backlog-title"><div class="card-head"><h2 id="backlog-title">待跟进问题（含往周未结）</h2><span class="card-text">截至 '+esc(data.as_of)+'</span></div>'+backlog+'</section>'+
-    '<section class="card" aria-label="本周状态更新"><div class="card-head"><div class="head-area">'+icon("dashboard")+'<h2>本周状态更新</h2></div>'+withIssues(weekLink,"查看本周更新")+'</div><div class="slab">'+metrics+'</div></section>'+laterPanel+
+    '<section class="card" aria-label="本周状态更新"><div class="card-head"><div class="head-area">'+icon("dashboard")+'<h2>本周状态更新</h2></div>'+withIssues(weekLink,"查看本周更新")+'</div><div class="slab">'+metrics+'</div></section>'+balancePanel(data)+laterPanel+
     '<div class="dashboard-grid"><section class="card"><div class="card-head"><h2 id="weekly-events-title">状态变更记录</h2><span class="card-text">'+esc(weekLabel(w))+'</span></div><div class="card-body">'+eventBody+'<div class="hint-row"><small>截至所选日</small>'+pending+'</div></div></section>'+
     '<section class="card"><div class="card-head"><h2 id="weekly-plans-title">本周实施计划与整改</h2>'+withIssues({mode:"planned",week:w,scope:"all"},"查看全部")+'</div><div class="card-body">'+planBody+'<div class="hint-row">'+withIssues({mode:"unreported",week:w,scope:"all"},"查看计划中尚未上报的项")+'</div></div></section></div>'+
     '<section class="card"><div class="card-head"><div class="head-area">'+icon("production")+'<h2>'+esc(line.name)+'整体情况</h2></div><span class="card-text">截至 '+esc(data.as_of || data.end)+'</span></div>'+overall+
